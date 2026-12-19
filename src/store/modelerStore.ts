@@ -7,7 +7,7 @@ import { applyNodeParamPatch, normalizeNodeParams, normalizeTreeParams } from '.
 import { decodeProjectDocument, decodeTree } from '../types/documentDecoder';
 import { FormulaError, parameterUnitFor, resolveNodeFormulas, resolveTreeFormulas } from '../types/formulas';
 import { useViewportStore } from './viewportStore';
-import { useTreeUiStore } from './treeUiStore';
+import { useTreeUiStore, type CombineMode } from './treeUiStore';
 import * as THREE from 'three';
 import { nodeWorldBounds } from '../engine/nodeBounds';
 import { useProjectComponentStore } from './componentLibrary';
@@ -90,7 +90,7 @@ interface ModelerState {
   setEvaluating: (v: boolean) => void;
   setError: (e: string | null) => void;
   setProjectName: (name: string) => void;
-  moveNode: (sourceId: string, targetId: string) => void;
+  moveNode: (sourceId: string, targetId: string, compact?: boolean) => void;
   clipboard: SDFNodeUI | null;
   copySelected: () => void;
   pasteToSelected: () => void;
@@ -114,6 +114,7 @@ function createNode(kind: string, children: SDFNodeUI[] = []): SDFNodeUI {
     kind,
     label: NODE_LABELS[kind] || kind,
     params: normalizeNodeParams(kind, NODE_DEFAULTS[kind]),
+    ...(kind === 'text' ? { data: { font: 'Helvetiker', text: 'Text' } } : {}),
     children,
     enabled: true,
   };
@@ -312,7 +313,7 @@ function hasRoom(node: SDFNodeUI): boolean {
  *
  * Verified as `Attach` in specs/NodeTreeFixed.tla.
  */
-function attachChild(tree: SDFNodeUI, parentId: string, child: SDFNodeUI): SDFNodeUI {
+function attachChild(tree: SDFNodeUI, parentId: string, child: SDFNodeUI, mode: CombineMode = 'union'): SDFNodeUI {
   const parent = findNode(tree, parentId);
   if (!parent) return tree;
 
@@ -328,7 +329,7 @@ function attachChild(tree: SDFNodeUI, parentId: string, child: SDFNodeUI): SDFNo
     });
   }
 
-  const union = createNode('union', [cloneTree(parent), child]);
+  const union = createNode(mode, [cloneTree(parent), child]);
   return tree.id === parentId ? union : updateInTree(tree, parentId, () => union);
 }
 
@@ -703,6 +704,7 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
       kind,
       label: NODE_LABELS[kind] || kind,
       params: { ...defaults },
+      data: kind === 'text' ? { text: 'Text', font: 'Helvetiker' } : node.kind === 'text' ? undefined : node.data,
       expressions: undefined,
     }));
     set(commit(get(), newTree));
@@ -960,12 +962,10 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
     }
     const newNode = hydrate(validated);
     const { tree } = get();
-    // "Takes no children", not "is in the primitives palette". `text` and
-    // `mesh` are leaves that the palette does not offer — a mesh only exists
-    // once a file has been imported — and treating them as operators made them
-    // land as wrappers with nothing to wrap, or not land at all.
-    const isPrim = expectedChildren(newNode.kind) === 0;
-    const isOp = !isPrim; // boolean, modifier, transform, pattern
+    // A populated preset or library component is a whole subtree. Wrapping
+    // would replace its children and silently destroy the imported geometry.
+    const isOp = expectedChildren(newNode.kind) > 0 && newNode.children.length === 0;
+    const mode = useTreeUiStore.getState().combineMode;
 
     // Commit plus the expansion bookkeeping this action shares across branches.
     const place = (newTree: SDFNodeUI, selectedId: string, extraExpanded?: string[]) => {
@@ -987,44 +987,21 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
       return tree.id === target.id ? newNode : updateInTree(tree, target.id, () => newNode);
     };
 
-    // No specific target (dropped on empty area): union with root. An
-    // operation falls through and is ignored -- deliberate, and asserted by
-    // "ignores a dropped operation with no target on an existing tree".
-    // The model flags it as a silent no-op, which it is; it is a UX gap
-    // rather than a defect, so it is left alone. See specs/README.md.
     if (!targetId) {
-      if (isPrim) {
-        const unionNode = createNode('union', [tree, newNode]);
-        place(unionNode, newNode.id, [unionNode.id]);
-      }
+      if (!isOp) {
+        const combined = createNode(mode, [tree, newNode]);
+        place(combined, newNode.id, [combined.id]);
+      } else set({ error: 'Select a shape to wrap first.' });
       return;
     }
-
-    // Dropped on a specific node
-    const targetNode = findNode(tree, targetId);
-    if (!targetNode) return;
-    // Classify the target by arity -- the same question already asked of the
-    // dropped node above. Asking `NODE_KINDS.primitives.includes(...)` instead
-    // answered "no" for `text` and `mesh`, which take no children either, so
-    // they fell through to the `targetExpected === 0` branch and were handed a
-    // child that the mesher never reads (#120).
-    const targetIsLeaf = expectedChildren(targetNode.kind) === 0;
-
-    if (isOp && targetIsLeaf) {
-      // Operation dropped on a leaf → WRAP it
-      place(wrap(targetNode), newNode.id, [newNode.id]);
-    } else if (isPrim && targetIsLeaf) {
-      // Shape dropped on a leaf → wrap both in a Union
-      const unionNode = createNode('union', [cloneTree(targetNode), newNode]);
-      const newTree = tree.id === targetId ? unionNode : updateInTree(tree, targetId, () => unionNode);
-      place(newTree, newNode.id, [unionNode.id]);
-    } else if (isOp && !hasRoom(targetNode)) {
-      // Operation dropped on an operation that's full → wrap the target.
-      // A deliberate gesture, not an overflow, so it stays ahead of attachChild.
-      place(wrap(targetNode), newNode.id, [newNode.id]);
+    const target = findNode(tree, targetId);
+    if (!target) return;
+    if (isOp && !hasRoom(target)) {
+      place(wrap(target), newNode.id, [newNode.id]);
     } else {
-      // Room, a vacated slot, or a full target that unions in place.
-      place(attachChild(tree, targetId, newNode), newNode.id, [targetId]);
+      const result = attachChild(tree, targetId, newNode, mode);
+      const parent = findParentOf(result, newNode.id);
+      place(result, newNode.id, [parent?.id ?? targetId]);
     }
   },
 
@@ -1034,7 +1011,7 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
   setError: (error) => set({ error }),
   setProjectName: (projectName) => set({ projectName }),
 
-  moveNode: (sourceId, targetId) => {
+  moveNode: (sourceId, targetId, compact) => {
     const { tree } = get();
     if (!tree) return;
     // Don't move a node into itself or its descendants
@@ -1049,13 +1026,23 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
     // source's only child up into the vacated slot *and* send a copy of that
     // child along inside the source -- one id in two places, which makes
     // `findNode` see only the first and `updateInTree` rewrite both (#120).
-    const detached = removeFromTree(cloneTree(tree), sourceId, false);
+    const parent = findParentOf(tree, sourceId);
+    if (parent?.id === targetId) return;
+    const sibling = parent?.children.find(child => child.id !== sourceId && child.kind !== '_empty');
+    // Only collapse an unmodified sharp union. Other operators have distinct
+    // operand roles or parameters that must survive for the user to repair.
+    const collapse = compact && parent?.kind === 'union' && parent.enabled &&
+      !parent.expressions && !parent.group && parent.label === NODE_LABELS.union &&
+      parent.params.smooth === 0 && sibling?.enabled;
+    const detached = collapse ? updateInTree(tree, parent.id, () => sibling)
+      : removeFromTree(tree, sourceId, false);
     if (!detached) return;
 
-    const newTree = attachChild(detached, targetId, cloneTree(sourceNode));
+    const newTree = attachChild(detached, targetId, sourceNode, useTreeUiStore.getState().combineMode);
 
     const expanded = new Set(get().expandedNodes);
-    expanded.add(targetId);
+    expanded.add(findParentOf(newTree, sourceId)?.id ?? targetId);
+    if (parent && !collapse) expanded.add(parent.id);
     set(commit(get(), newTree, { expandedNodes: expanded }));
   },
 

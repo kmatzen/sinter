@@ -1,3 +1,5 @@
+import { expandShape } from './nodebox';
+import { textProblem } from '../worker/sdf/vectorText';
 import { NODE_DEFAULTS, NODE_LABELS, expectedChildren, type SDFNodeUI } from './operations';
 import { normalizeNodeParams } from './parameterSchema';
 import type { ProjectCheckpoint, ProjectFileBody } from '../storage/types';
@@ -165,7 +167,7 @@ function decodeData(kind: string, input: unknown, path: string, context: Context
   if (input === undefined) return undefined;
   const raw = record(input, `${path}.data`);
   const allowed = kind === 'mesh' ? new Set(['meshPositions', 'meshName', 'meshTopology', 'meshImportUnit', 'meshImportOrientation', 'meshImportDeclaredUnit'])
-    : kind === 'text' ? new Set(['text', 'glyphPaths']) : new Set<string>();
+    : kind === 'text' ? new Set(['text', 'glyphPaths', 'font']) : new Set<string>();
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(raw)) {
     if (key.length > 64) throw new DocumentDecodeError(`${path}.data contains an overlong key`);
@@ -187,6 +189,11 @@ function decodeData(kind: string, input: unknown, path: string, context: Context
     }
     out[key] = value;
   }
+  if (kind === 'text' && out.font !== undefined) {
+    if (out.font !== 'Helvetiker' || out.glyphPaths !== undefined) throw new DocumentDecodeError(path + ' invalid font or conflicting outlines');
+    const problem = textProblem(out.text ?? '');
+    if (problem) throw new DocumentDecodeError(path + ' ' + problem);
+  }
   if (kind === 'mesh' && typeof out.meshPositions !== 'string') {
     throw new DocumentDecodeError(`${path} imported mesh has no geometry payload`);
   }
@@ -198,7 +205,9 @@ function decodeNode(input: unknown, path: number[], depth: number, context: Cont
   const labelPath = path.length ? `tree.children[${path.join('].children[')}]` : 'tree';
   if (depth > MAX_DOCUMENT_DEPTH) throw new DocumentDecodeError(`tree exceeds maximum depth ${MAX_DOCUMENT_DEPTH}`);
   if (++context.nodes > MAX_DOCUMENT_NODES) throw new DocumentDecodeError(`tree exceeds maximum node count ${MAX_DOCUMENT_NODES}`);
-  const raw = record(input, labelPath);
+  let raw = record(input, labelPath);
+  try { raw = expandShape(raw, labelPath); }
+  catch (error) { throw new DocumentDecodeError(error instanceof Error ? error.message : labelPath + ' invalid shape'); }
   if (typeof raw.kind !== 'string' || !KNOWN_KINDS.has(raw.kind)) {
     throw new DocumentDecodeError(`${labelPath}.kind is unknown`);
   }

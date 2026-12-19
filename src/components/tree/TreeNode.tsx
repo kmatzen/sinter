@@ -183,7 +183,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
           // places the node instead of changing the selection. Tapping the node
           // being moved is the cancel.
           if (movingNodeId) {
-            if (movingNodeId !== node.id) moveNode(movingNodeId, node.id);
+            if (movingNodeId !== node.id) moveNode(movingNodeId, node.id, true);
             cancelMove();
             return;
           }
@@ -194,7 +194,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             if (movingNodeId) {
-              if (movingNodeId !== node.id) moveNode(movingNodeId, node.id);
+              if (movingNodeId !== node.id) moveNode(movingNodeId, node.id, true);
               cancelMove();
             } else if (!isLocked) selectNode(node.id, event.metaKey || event.ctrlKey ? 'toggle' : event.shiftKey ? 'range' : 'replace');
           } else if (event.key === 'ArrowRight' && hasChildren && !isExpanded) {
@@ -217,7 +217,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
         }}
         onDragOver={(e) => {
           e.preventDefault();
-          e.dataTransfer.dropEffect = 'move';
+          e.dataTransfer.dropEffect = e.dataTransfer.types.includes('application/sinter-node') ? 'copy' : 'move';
           setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
@@ -232,7 +232,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
           }
           const sourceId = e.dataTransfer.getData('text/plain');
           if (sourceId && sourceId !== node.id) {
-            moveNode(sourceId, node.id);
+            moveNode(sourceId, node.id, true);
           }
         }}
       >
@@ -374,6 +374,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
             child.kind === '_empty' ? (
               <PlaceholderSlot
                 key={child.id}
+                slotLabel={node.kind === 'subtract' ? (i === 0 ? 'base' : 'cutter') : undefined}
                 parentId={node.id}
                 depth={depth + 1}
                 isLast={i === node.children.length - 1 && missingSlots === 0}
@@ -394,6 +395,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
           {Array.from({ length: missingSlots }).map((_, i) => (
             <PlaceholderSlot
               key={`empty-${i}`}
+              slotLabel={node.kind === 'subtract' ? (node.children.length + i === 0 ? 'base' : 'cutter') : undefined}
               parentId={node.id}
               depth={depth + 1}
               isLast={i === missingSlots - 1}
@@ -406,7 +408,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
   );
 });
 
-function PlaceholderSlot({ parentId, depth, isLast, urgent }: { parentId: string; depth: number; isLast: boolean; urgent?: boolean }) {
+function PlaceholderSlot({ parentId, depth, isLast, urgent, slotLabel }: { slotLabel?: string; parentId: string; depth: number; isLast: boolean; urgent?: boolean }) {
   const moveNode = useModelerStore((s) => s.moveNode);
   const addNodeFromData = useModelerStore((s) => s.addNodeFromData);
   const movingNodeId = useTreeUiStore((s) => s.movingNodeId);
@@ -448,10 +450,10 @@ function PlaceholderSlot({ parentId, depth, isLast, urgent }: { parentId: string
         }}
         onClick={() => {
           if (!movingNodeId) return;
-          moveNode(movingNodeId, parentId);
+          moveNode(movingNodeId, parentId, true);
           cancelMove();
         }}
-        onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; setDragOver(true); }}
+        onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = e.dataTransfer.types.includes('application/sinter-node') ? 'copy' : 'move'; setDragOver(true); }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => {
           e.preventDefault();
@@ -463,7 +465,7 @@ function PlaceholderSlot({ parentId, depth, isLast, urgent }: { parentId: string
             return;
           }
           const sourceId = e.dataTransfer.getData('text/plain');
-          if (sourceId) moveNode(sourceId, parentId);
+          if (sourceId) moveNode(sourceId, parentId, true);
         }}
       >
         <span
@@ -474,7 +476,7 @@ function PlaceholderSlot({ parentId, depth, isLast, urgent }: { parentId: string
             background: urgent ? 'rgba(212,90,90,0.06)' : 'transparent',
           }}
         >
-          {movingNodeId ? 'move here' : urgent ? '\u26A0 needs shape' : 'drop here'}
+          {movingNodeId ? 'move here' : slotLabel ? 'Needs ' + slotLabel : urgent ? '\u26A0 needs shape' : 'drop here'}
         </span>
       </div>
     </div>

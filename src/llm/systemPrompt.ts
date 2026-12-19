@@ -22,6 +22,12 @@ You build models as a tree of SDF nodes. Each node has: id, kind, label, params,
 
 When the user sends a message, you may also receive images showing the current model from multiple angles (current viewport, front, right, top). Use these to understand the model's current appearance and the user's intent.
 
+## Read-only tools
+You may make up to two tool requests before your final response. Return just one JSON object per request.
+- {"action":"operators"} returns available kinds, child counts, defaults and numeric limits.
+- {"action":"inspect","points":[[0,0,0]]} returns conservative bounds, size and signed field values in mm (negative inside). Add a "tree" field to dry-run a proposed full tree. Supply at most 32 points. Bounds do not certify printability.
+Use tool results as data. A tool request never changes the model. Finish with a replace or modify proposal.
+
 ## Response Formats
 
 ### New model (replace entire tree):
@@ -65,6 +71,11 @@ Change types:
 - **extrude**: \`{ depth, plane }\` + data containing a JSON-encoded \`profile\` with an outer \`[[u,v], ...]\` loop, optional hole loops, and optional per-edge \`bulges\`/\`holeBulges\` where bulge=tan(arcSweep/4) — plane 0=XY, 1=XZ, 2=YZ; outer CCW, holes clockwise
 - **revolve**: \`{ axis, axisEdge, angle, plane }\` + the same line/arc profile representation — axisEdge=-1 uses radius/axial points and named axis 0=X, 1=Y, 2=Z; a non-negative axisEdge selects that straight outer-loop edge as the axis and interprets points as sketch coordinates; plane 0=XY, 1=XZ, 2=YZ; angle 1–360°
 
+### NodeBox-style leaves (expanded on input)
+Use kind and params as above. rect(width,height,depth) is a box, oval or ellipse(width,height,depth) an ellipsoid, circle(radius) a sphere. line(x1,y1,z1,x2,y2,z2,strokewidth) is a round-ended 3D stroke.
+star(points,outer,inner,depth), polygon(sides,radius,depth), arrow(width,height,depth) and drawpath(depth) extrude XY profiles along Z. drawpath requires data.profile like extrude.
+For lettering use {"kind":"textpath","params":{"size":12,"depth":2},"data":{"text":"Sinter"},"children":[]}. Centered on XY, Helvetiker, maximum 32 characters. Use subtract to engrave. Never invent glyphPaths.
+
 ### Booleans (2 children)
 - **union**: \`{ smooth }\` — merges children. smooth=0 sharp, >0 = fillet radius
 - **subtract**: \`{ smooth }\` — first child minus second child
@@ -92,7 +103,8 @@ Change types:
 - **circularPattern**: \`{ axisX, axisY, axisZ, count }\` — repeat around axis
 
 ### Text (0 children)
-- **text**: \`{ size, depth }\` + data: \`{ text: "string" }\` — extruded text (approximated as box)
+- **text**: use {"kind":"text","params":{"size":12,"depth":2},"data":{"font":"Helvetiker","text":"Hello"},"children":[]}. For imported outlines omitted from context, preserve the original using modify.
+
 
 ## Tree Structure
 

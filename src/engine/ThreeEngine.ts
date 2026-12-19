@@ -25,7 +25,7 @@ type ViewportSnapshot = ReturnType<typeof useViewportStore.getState>;
 
 /** Whether a viewport-store write can change pixels in the WebGL canvas. */
 export function viewportChangeAffectsCanvas(state: ViewportSnapshot, previous: ViewportSnapshot): boolean {
-  return state.projection !== previous.projection ||
+  return state.previewQuality !== previous.previewQuality || state.projection !== previous.projection ||
     state.dragging !== previous.dragging ||
     state.gizmoMode !== previous.gizmoMode ||
     state.gizmoSpace !== previous.gizmoSpace ||
@@ -209,7 +209,7 @@ export class ThreeEngine {
     // Clip plane, gizmo mode and space, dragging.
     this.unsubscribes.push(useViewportStore.subscribe((state, previous) => {
       if (state.projection !== this.projection) this.setProjection(state.projection);
-      if (state.dragging !== previous.dragging) this.applyPixelRatio();
+      if (state.dragging !== previous.dragging || state.previewQuality !== previous.previewQuality) this.applyPixelRatio();
       // This store also owns high-frequency UI-only state such as hovered node,
       // cursor measurements and snap labels. None of those is consumed by the
       // WebGL scene. Invalidating here unconditionally turned a tree-row hover
@@ -282,7 +282,9 @@ export class ThreeEngine {
     const active = this.interacting || useViewportStore.getState().dragging;
     const display = useModelerStore.getState().sdfDisplay;
     const params = display?.sourceParamCount ?? display?.paramCount ?? 0;
-    const ratio = active ? interactivePixelRatio(full, params) : full;
+    const quality = useViewportStore.getState().previewQuality;
+    const ratio = quality === 'full' ? full : active ? interactivePixelRatio(full, params)
+      : quality === 'draft' ? full / 2 : full;
     if (Math.abs(this.renderer.getPixelRatio() - ratio) < 1e-6) return;
     this.renderer.setPixelRatio(ratio);
     const w = this.container.clientWidth;

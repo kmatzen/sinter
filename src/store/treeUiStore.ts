@@ -9,7 +9,11 @@ import { create } from 'zustand';
  * separate store means a stray move-mode cannot end up in a project file or
  * eat an undo step.
  */
+export type CombineMode = 'union' | 'subtract' | 'intersect';
+
 interface TreeUiState {
+  combineMode: CombineMode;
+  setCombineMode: (mode: CombineMode) => void;
   /**
    * The node the user has picked up and not yet placed, or null.
    *
@@ -40,6 +44,8 @@ function toggled(values: Set<string>, id: string): Set<string> {
 }
 
 export const useTreeUiStore = create<TreeUiState>((set) => ({
+  combineMode: 'union',
+  setCombineMode: combineMode => set({ combineMode }),
   movingNodeId: null,
   lockedNodeIds: new Set(),
   hiddenNodeIds: new Set(),
@@ -50,5 +56,5 @@ export const useTreeUiStore = create<TreeUiState>((set) => ({
   toggleHidden: (id) => set((state) => ({ hiddenNodeIds: toggled(state.hiddenNodeIds, id) })),
   isolate: (id) => set({ isolatedNodeId: id }),
   showAll: () => set({ hiddenNodeIds: new Set(), isolatedNodeId: null }),
-  resetViewState: () => set({ movingNodeId: null, lockedNodeIds: new Set(), hiddenNodeIds: new Set(), isolatedNodeId: null }),
+  resetViewState: () => set({ combineMode: 'union', movingNodeId: null, lockedNodeIds: new Set(), hiddenNodeIds: new Set(), isolatedNodeId: null }),
 }));

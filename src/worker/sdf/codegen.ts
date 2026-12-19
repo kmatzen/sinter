@@ -152,7 +152,7 @@ function emitDistanceFunction(node: SDFNode): string {
  * The point of this block is that it is a *transcription* and not a second
  * design. `sdf-parity` holds the two evaluators to agreement within
  * `scale * 2e-3`, and every constant here — the 9 samples, the 4 Newton steps,
- * the 1e-10 derivative floor, the 4-segment winding subdivision — exists
+ * the 1e-10 derivative floor, the monotone crossing rule — exists
  * because the CPU side chose it. Changing one without changing the other
  * reopens exactly the divergence this replaces.
  *
@@ -211,15 +211,22 @@ float glyph_distBez(vec2 p, vec2 a, vec2 b, vec2 c) {
   return length(glyph_bez(bestT, a, b, c) - p);
 }
 
+float glyph_crossing(vec2 p, vec2 a, vec2 b, vec2 c) {
+  if ((a.y <= p.y) == (c.y <= p.y)) return 0.0;
+  float dir = c.y > a.y ? 1.0 : -1.0;
+  float v = b.y - a.y, dy = p.y - a.y;
+  float root = sqrt(max(0.0, v*v + dy*(a.y - 2.0*b.y + c.y)));
+  float t = dy == 0.0 ? 0.0 : dy/(v + dir*root);
+  return glyph_bez1(t, a.x, b.x, c.x) > p.x ? dir : 0.0;
+}
+
 float glyph_windBez(vec2 p, vec2 a, vec2 b, vec2 c) {
-  float w = 0.0;
-  vec2 prev = a;
-  for (int i = 1; i <= 4; i++) {
-    vec2 nx = glyph_bez(float(i) / 4.0, a, b, c);
-    w += glyph_windLine(p, prev, nx);
-    prev = nx;
-  }
-  return w;
+  if (b.y >= min(a.y,c.y) && b.y <= max(a.y,c.y)) return glyph_crossing(p,a,b,c);
+  float t = (a.y-b.y)/(a.y-2.0*b.y+c.y);
+  vec2 u = mix(a,b,t), v = mix(b,c,t);
+  v.y = u.y;
+  vec2 m = vec2(mix(u.x,v.x,t),u.y);
+  return glyph_crossing(p,a,u,m) + glyph_crossing(p,m,v,c);
 }
 
 void glyph_accLine(vec2 p, vec2 a, vec2 b, inout float minD, inout float w) {
@@ -228,8 +235,11 @@ void glyph_accLine(vec2 p, vec2 a, vec2 b, inout float minD, inout float w) {
 }
 
 void glyph_accBez(vec2 p, vec2 a, vec2 b, vec2 c, inout float minD, inout float w) {
-  minD = min(minD, glyph_distBez(p, a, b, c));
-  w += glyph_windBez(p, a, b, c);
+  vec2 lo = min(a, min(b, c));
+  vec2 hi = max(a, max(b, c));
+  vec2 gap = max(lo - p, p - hi);
+  if (max(gap.x, gap.y) <= minD) minD = min(minD, glyph_distBez(p, a, b, c));
+  if (p.y >= lo.y && p.y <= hi.y && p.x <= hi.x) w += glyph_windBez(p, a, b, c);
 }`;
 
 let glyphHelpersEmitted = false;
@@ -387,10 +397,20 @@ function emitGlyphHelper(
   body.push(`vec2 q = vec2(gp.x + ${g(gw / 2)}, -(gp.y - ${g((ga + gd) / 2)}));`);
   body.push(`float minD = 1.0e30;`);
   body.push(`float w = 0.0;`);
-  for (const s of segs) {
+  // Large runs must share a loop body. Inlining a Newton solve for every
+  // glyph edge at every SDF call site can stall browser shader compilation.
+  if (segs.length > 4) {
+    const edges = segs.map(s => `vec4(${g(s.x0)}, ${g(s.y0)}, ${g(s.x1)}, ${g(s.y1)})`);
+    body.push(`const vec4 lines[${edges.length}] = vec4[](${edges.join(',')});`);
+    body.push(`for (int i = 0; i < ${edges.length}; ++i) glyph_accLine(q, lines[i].xy, lines[i].zw, minD, w);`);
+  } else for (const s of segs) {
     body.push(`glyph_accLine(q, vec2(${g(s.x0)}, ${g(s.y0)}), vec2(${g(s.x1)}, ${g(s.y1)}), minD, w);`);
   }
-  for (const b of bezs) {
+  if (bezs.length > 1) {
+    const curves = bezs.map(b => `mat3x2(${[b.x0,b.y0,b.x1,b.y1,b.x2,b.y2].map(g).join(',')})`);
+    body.push(`const mat3x2 curves[${curves.length}] = mat3x2[](${curves.join(',')});`);
+    body.push(`for (int i = 0; i < ${curves.length}; ++i) glyph_accBez(q, curves[i][0], curves[i][1], curves[i][2], minD, w);`);
+  } else for (const b of bezs) {
     body.push(
       `glyph_accBez(q, vec2(${g(b.x0)}, ${g(b.y0)}), vec2(${g(b.x1)}, ${g(b.y1)}), vec2(${g(b.x2)}, ${g(b.y2)}), minD, w);`,
     );

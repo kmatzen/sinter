@@ -2,7 +2,7 @@ import { getEngineRef } from '../engine/engineRef';
 import { useModelerStore } from '../store/modelerStore';
 import { useProjectStore } from '../store/projectStore';
 import { useViewportStore } from '../store/viewportStore';
-import { isTreeExportable, NODE_LABELS } from '../types/operations';
+import { isTreeExportable, NODE_KINDS, NODE_LABELS } from '../types/operations';
 
 export type CommandCategory = 'Project' | 'Edit' | 'Add' | 'Tree' | 'View' | 'Help';
 
@@ -42,8 +42,8 @@ const exportReason = () => {
   return null;
 };
 
-const primitives = ['box', 'sphere', 'cylinder', 'torus', 'cone', 'capsule', 'ellipsoid'];
-const wrappers = ['union', 'subtract', 'intersect', 'shell', 'offset', 'round', 'mirror', 'halfSpace', 'linearPattern', 'circularPattern', 'translate', 'rotate', 'scale'];
+const primitives = NODE_KINDS.primitives;
+const wrappers = [...NODE_KINDS.booleans, ...NODE_KINDS.modifiers, ...NODE_KINDS.patterns, ...NODE_KINDS.transforms];
 
 export const editorCommands: EditorCommand[] = [
   { id: 'project.new', title: 'New project', category: 'Project', aliases: ['clear document'], run: () => toolbar('new') },

@@ -255,14 +255,14 @@ export async function deleteLocalBackup(): Promise<void> {
   }
 }
 
-export async function startLocalAutoSave(): Promise<void> {
+export async function startLocalAutoSave(write: () => Promise<unknown> = saveToLocal): Promise<void> {
   if (unsubscribers.length) return;
   const generation = ++startGeneration;
   await loadFromLocal();
   if (generation !== startGeneration || unsubscribers.length) return;
   const schedule = () => {
     if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => { void saveToLocal(); }, 1000);
+    debounceTimer = setTimeout(() => { void write(); }, 1000);
   };
   const unsubModeler = useModelerStore.subscribe((state, previous) => {
     // Only fields serialized by toJSON should reset the backup timer. Worker
@@ -275,7 +275,9 @@ export async function startLocalAutoSave(): Promise<void> {
     ) schedule();
   });
   const unsubViewport = useViewportStore.subscribe((state, previous) => {
-    if (state.namedViews !== previous.namedViews || state.pinnedMeasurements !== previous.pinnedMeasurements) schedule();
+    if (state.namedViews !== previous.namedViews || state.pinnedMeasurements !== previous.pinnedMeasurements ||
+        state.measurementUnit !== previous.measurementUnit || state.measurementPrecision !== previous.measurementPrecision ||
+        state.measurementFractionalDenominator !== previous.measurementFractionalDenominator) schedule();
   });
   const unsubComponents = useProjectComponentStore.subscribe(schedule);
   const unsubConfigurations = useConfigurationStore.subscribe(schedule);
