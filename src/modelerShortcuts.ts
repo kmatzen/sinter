@@ -1,6 +1,13 @@
+import { hasOpenDialog } from './components/ui/useDialogFocus';
 import { runEditorCommand } from './commands/editorCommands';
 
 export function handleModelerKeyDown(e: KeyboardEvent) {
+  if (e.defaultPrevented || e.isComposing) return;
+  if (hasOpenDialog()) {
+    // Don't let the browser save the page or bookmark it in place of an edit.
+    if ((e.metaKey || e.ctrlKey) && ['s', 'd', 'k'].includes(e.key.toLowerCase())) e.preventDefault();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     runEditorCommand('help.command-palette');
@@ -14,7 +21,7 @@ export function handleModelerKeyDown(e: KeyboardEvent) {
     return;
   }
 
-  if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'TEXTAREA') return;
+  if (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.matches('input,textarea,select'))) return;
 
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); runEditorCommand('edit.undo'); }
   if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'y' || (e.key.toLowerCase() === 'z' && e.shiftKey))) { e.preventDefault(); runEditorCommand('edit.redo'); }

@@ -1,4 +1,6 @@
-import { saveToLocal, startLocalAutoSave, stopLocalAutoSave } from './localPersist';
+import { currentProjectJSON, saveToLocal, startLocalAutoSave, stopLocalAutoSave } from './localPersist';
+import { createLocalCopy } from '../storage/localCopies';
+import { ensureConsent } from './consent';
 import { create } from 'zustand';
 import { useModelerStore } from './modelerStore';
 import { useAuthStore, getCurrentProvider } from './authStore';
@@ -125,22 +127,58 @@ export function isCloudDirty(): boolean {
   return bodyHash() !== useProjectStore.getState().lastSavedHash;
 }
 
+/** Persist an editable snapshot without changing the cloud revision or autosave slots. */
+export async function saveLocalCopy(): Promise<boolean> {
+  const { generation, saving } = useProjectStore.getState();
+  if (saving) return false;
+  // A local recovery copy does not resolve a concurrent cloud conflict.
+  useProjectStore.setState(s => ({ saving: true, saveError: s.saveConflict ? s.saveError : null }));
+  try {
+    const json = currentProjectJSON();
+    if (!await ensureConsent('local') || useProjectStore.getState().generation !== generation) return false;
+    await createLocalCopy(json);
+    if (useProjectStore.getState().generation !== generation) return false;
+    if (json !== currentProjectJSON()) {
+      useModalStore.getState().showToast('Local copy saved. Newer changes were kept open.');
+      return false;
+    }
+    useModalStore.getState().showToast('Local copy saved in Projects');
+    return true;
+  } catch (error) {
+    if (useProjectStore.getState().generation === generation) {
+      const detail = error instanceof Error ? error.message : 'Browser storage is unavailable';
+      const message = `Could not save local copy. ${detail}`;
+      if (useProjectStore.getState().saveConflict) useModalStore.getState().showToast(message);
+      else useProjectStore.setState({ saveError: message });
+    }
+    return false;
+  } finally {
+    if (useProjectStore.getState().generation === generation) useProjectStore.setState({ saving: false });
+  }
+}
+
 export function requestDocumentReplacement(replace: () => void | Promise<void>): void {
   if (!isCloudDirty()) {
     void replace();
     return;
   }
+  const guest = !getCurrentProvider() && !useProjectStore.getState().provider;
   useModalStore.getState().showConfirm(
-    'This project has changes that have not been saved to cloud. Save them before replacing the document?',
+    guest
+      ? 'Keep an editable copy in this browser before replacing the current draft? Discard replaces the draft without making a copy.'
+      : 'This project has changes that have not been saved to cloud. Save them before replacing the document?',
     () => { void replace(); },
     {
       confirmLabel: 'Discard',
-      secondaryLabel: 'Save',
-      onSecondary: () => {
-        void useProjectStore.getState().save().then((saved) => {
-          if (saved) void replace();
-          else useModalStore.getState().showToast('Save failed. The current project was kept open.');
-        });
+      secondaryLabel: guest ? 'Keep a local copy' : 'Save',
+      onSecondary: async () => {
+        const state = useProjectStore.getState();
+        const saved = guest ? await saveLocalCopy() : await state.save();
+        if (useProjectStore.getState().generation !== state.generation) return;
+        if (saved && (guest || !isCloudDirty())) void replace();
+        else if (!guest) useModalStore.getState().showToast(saved
+          ? 'Newer changes were kept open.'
+          : 'Save failed. The current project was kept open.');
       },
     },
   );
@@ -176,6 +214,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
   save: async () => {
     const { saving, projectId, provider, remoteName, revision, generation, checkpoints, lastSavedTree, lastSavedParameters, lastSavedViews, lastSavedMeasurements, lastSavedConfigurations, lastSavedActiveConfigurationId } = get();
     if (saving) return false;
+    if (!provider && !getCurrentProvider()) return saveLocalCopy();
 
     const hash = bodyHash();
     if (hash === get().lastSavedHash && projectId) return true;

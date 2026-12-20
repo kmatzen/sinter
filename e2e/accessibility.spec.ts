@@ -38,13 +38,10 @@ test('representative keyboard modeling workflow is accessible', async ({ page })
   await page.getByRole('textbox', { name: 'Width' }).fill('42');
   await page.keyboard.press('Enter');
 
-  // Save errors and export lifecycle are essential screen-reader feedback,
-  // not just toolbar behavior. Exercise them from the keyboard in the same
-  // representative workflow that axe audits.
+  // Confirm the app announces keyboard saves in a live region.
   await page.getByRole('textbox', { name: 'Project name' }).focus();
   await page.keyboard.press('Control+s');
-  await expect(page.getByRole('alert')).toContainText('Sign in to save to cloud');
-  await page.getByRole('button', { name: 'Dismiss save error' }).press('Enter');
+  await expect(page.getByRole('status').filter({ hasText: 'Local copy saved in Projects' })).toBeVisible();
 
   await page.getByRole('combobox', { name: 'Export resolution' }).selectOption('128');
   const exportButton = page.getByRole('button', { name: 'Export STL' });

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { hasOpenDialog } from '../ui/useDialogFocus';
 import { Copy, Pin, RotateCcw, Trash2, X } from 'lucide-react';
 import { useModelerStore } from '../../store/modelerStore';
 import { useViewportStore } from '../../store/viewportStore';
@@ -71,6 +72,7 @@ export function MeasurementOverlay() {
   useEffect(() => {
     if (!mode) return;
     const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || hasOpenDialog()) return;
       if (event.target instanceof HTMLInputElement || event.target instanceof HTMLSelectElement) return;
       if (event.key === 'Escape') { event.preventDefault(); toggleMode(); }
       if ((event.key === 'Backspace' || event.key === 'Delete') && anchors.length) { event.preventDefault(); undo(); }

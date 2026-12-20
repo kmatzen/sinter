@@ -128,6 +128,24 @@ describe('generateGLSL', () => {
     }
   });
 
+  it('only tracks coincident contacts for sharp cuts, including nested scaled cutters', () => {
+    const cut: SDFNode = {
+      kind: 'subtract', k: 0,
+      a: { kind: 'box', size: [50, 30, 50] },
+      b: { kind: 'cylinder', radius: 15, height: 30 },
+    };
+    const scaled: SDFNode = {
+      kind: 'transform', child: cut, tx: 40, ty: 0, tz: 0,
+      rx: 0, ry: 0, rz: 0, sx: 0.25, sy: 0.5, sz: 0.5,
+    };
+    const { glsl } = generateSDFFunction({ kind: 'union', a: scaled, b: cut, k: 0 }, { hotSourceIds: [] });
+    expect(glsl.match(/float sharpCut\(/g)).toHaveLength(1);
+    expect(glsl.match(/= sharpCut\(/g)).toHaveLength(2);
+    expect(glsl).toContain('cutContact * 0.250000');
+    expect(generateSDFFunction({ ...cut, k: 2 }).glsl).not.toContain('cutContact');
+    expect(generateSDFFunction(cut.a).glsl).not.toContain('cutContact');
+  });
+
   it('generates a finite support-plane shader for hull', () => {
     const a: SDFNode = { kind: 'sphere', radius: 2 };
     const b: SDFNode = { kind: 'transform', child: a, tx: 8, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 };

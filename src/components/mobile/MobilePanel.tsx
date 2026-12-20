@@ -9,13 +9,14 @@ interface Props {
    * each other, eating ~50px of a screen that has none to spare.
    */
   title?: string;
+  className?: string;
   side: 'left' | 'right';
   onClose: () => void;
   children: React.ReactNode;
 }
 
 /** Full-height slide-over panel for mobile viewports */
-export function MobilePanel({ title, side, onClose, children }: Props) {
+export function MobilePanel({ title, className = '', side, onClose, children }: Props) {
   const surface = useRef<HTMLDivElement>(null);
   useDialogFocus(surface, onClose);
 
@@ -30,7 +31,7 @@ export function MobilePanel({ title, side, onClose, children }: Props) {
         role="dialog"
         aria-modal="true"
         aria-label={title || 'Model tools'}
-        className={`relative flex flex-col w-[85vw] max-w-[320px] h-full pb-safe ${side === 'right' ? 'ml-auto pr-safe' : 'pl-safe'}`}
+        className={`${className} relative flex flex-col w-[85vw] max-w-[320px] h-full pb-safe ${side === 'right' ? 'ml-auto pr-safe' : 'pl-safe'}`}
         style={{ background: 'var(--bg-panel)' }}
         onClick={(e) => e.stopPropagation()}
       >

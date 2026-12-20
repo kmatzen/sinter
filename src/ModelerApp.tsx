@@ -12,6 +12,7 @@ import { useModelerStore } from './store/modelerStore';
 import { useChatStore } from './store/chatStore';
 import { startAutoSave } from './store/projectStore';
 import { AppModals } from './components/ui/AppModals';
+import { LocalBackupConflictBanner } from './components/ui/LocalBackupConflictBanner';
 import { handleModelerKeyDown } from './modelerShortcuts';
 import { CommandPalette } from './components/commands/CommandPalette';
 
@@ -94,6 +95,7 @@ function ModelerApp() {
   return (
     <div data-testid="modeler-app" className="h-full flex flex-col overflow-hidden" style={{ background: 'var(--bg-deep)', color: 'var(--text-primary)' }}>
       <Toolbar onMobileTree={() => setMobilePanel((p) => p === 'tree' ? null : 'tree')} onMobileProps={() => setMobilePanel((p) => p === 'props' ? null : 'props')} />
+      <LocalBackupConflictBanner />
       <div className="flex flex-1 min-h-0 relative">
         <NodeTreePanel />
         <Viewport />
@@ -112,8 +114,8 @@ function ModelerApp() {
       {/* No `title` on the panel — NodeTreeContent renders its own header, and
           carries the close button now that the panel no longer duplicates it. */}
       {mobilePanel === 'tree' && (
-        <MobilePanel side="left" onClose={() => setMobilePanel(null)}>
-          <div className="flex flex-col h-full">
+        <MobilePanel className="tree-drawer" side="left" onClose={() => setMobilePanel(null)}>
+          <div className="tree-drawer-body flex flex-col h-full">
             <NodeTreeContent onClose={() => setMobilePanel(null)} />
           </div>
         </MobilePanel>

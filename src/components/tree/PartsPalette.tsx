@@ -67,7 +67,7 @@ function ShapeTile({ kind, color }: { kind: string; color: string }) {
         e.dataTransfer.setData('application/sinter-node', simpleNodeData(kind));
         e.dataTransfer.effectAllowed = 'copy';
       }}
-      onClick={() => addNodeFromData(selectedId, JSON.parse(simpleNodeData(kind)))}
+      onClick={() => addNodeFromData(selectedId, JSON.parse(simpleNodeData(kind)), { paletteClick: true })}
       aria-label={`Add ${label}`}
       className="flex flex-col items-center justify-center gap-0.5 min-w-0 min-h-[50px] px-1 rounded cursor-grab active:cursor-grabbing select-none transition-colors"
       style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}
@@ -93,6 +93,7 @@ function OpPill({ kind, color }: { kind: string; color: string }) {
       draggable
       onDragStart={(e) => {
         e.dataTransfer.setData('application/sinter-node', simpleNodeData(kind));
+        e.dataTransfer.setData('application/sinter-operation', kind);
         e.dataTransfer.effectAllowed = 'copy';
       }}
       onClick={() => addNodeFromData(selectedId, JSON.parse(simpleNodeData(kind)))}
@@ -129,7 +130,7 @@ function PresetCard({ name, size, desc, dragData }: { name: string; size: string
         e.dataTransfer.setData('application/sinter-node', dragData);
         e.dataTransfer.effectAllowed = 'copy';
       }}
-      onClick={() => addNodeFromData(selectedId, JSON.parse(dragData))}
+      onClick={() => addNodeFromData(selectedId, JSON.parse(dragData), { paletteClick: true })}
       aria-label={`Add ${name} preset, ${size}: ${desc}`}
       title={`Add ${name} — ${size}: ${desc}`}
       className="flex items-start gap-1.5 px-2 py-1.5 tap-h rounded cursor-grab active:cursor-grabbing select-none transition-colors"
@@ -180,9 +181,17 @@ function LibraryCard({ component, onRename, onDelete, report }: { component: Per
       }
       if (!existing) merged.push(parameter);
     }
+    if (useModelerStore.getState().historyTransaction) return;
     beginHistoryTransaction();
     if (merged.length !== parameters.length) setParameters(merged);
-    addNode(selectedId, component.node);
+    const before = useModelerStore.getState().tree;
+    addNode(selectedId, component.node, { paletteClick: true });
+    if (useModelerStore.getState().tree === before) {
+      // An ambiguous or locked destination must not import parameters alone.
+      useModelerStore.getState().cancelHistoryTransaction();
+      report('Select a destination before inserting this component.');
+      return;
+    }
     commitHistoryTransaction();
     report(`Inserted ${component.name} as an independent copy`);
   };
@@ -236,7 +245,7 @@ export function PartsPalette() {
   };
 
   return (
-    <div className="flex flex-col" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+    <div className="parts-palette flex flex-col" style={{ borderTop: '1px solid var(--border-subtle)' }}>
       {/* Content */}
       <div className="p-2 overflow-y-auto" style={{ maxHeight: '220px' }}>
         {tab === 'shapes' && (

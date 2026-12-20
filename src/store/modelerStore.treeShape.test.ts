@@ -245,11 +245,9 @@ describe('NodeTree.tla — SelectionValid', () => {
 
     expect(getState().selectedNodeId).toBeNull();
 
-    // And the palette works again: with no selection, a shape unions with the
-    // root instead of vanishing.
-    const before = allIds(getState().tree).length;
+    // An untargeted palette addition replaces the single vacated slot.
     getState().addNodeFromData(getState().selectedNodeId, { kind: 'torus', params: {} });
-    expect(allIds(getState().tree).length).toBeGreaterThan(before);
+    expect(getState().tree!.children.map(child => child.kind)).toEqual(['torus', 'cylinder']);
   });
 
   it('keeps the selection when an unrelated branch is removed', () => {

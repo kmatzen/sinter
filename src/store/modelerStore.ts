@@ -7,6 +7,7 @@ import { applyNodeParamPatch, normalizeNodeParams, normalizeTreeParams } from '.
 import { decodeProjectDocument, decodeTree } from '../types/documentDecoder';
 import { FormulaError, parameterUnitFor, resolveNodeFormulas, resolveTreeFormulas } from '../types/formulas';
 import { useViewportStore } from './viewportStore';
+import { useModalStore } from './modalStore';
 import { useTreeUiStore, type CombineMode } from './treeUiStore';
 import * as THREE from 'three';
 import { nodeWorldBounds } from '../engine/nodeBounds';
@@ -25,11 +26,14 @@ export interface SDFDisplayData {
   hasWarn: boolean;
 }
 
-interface ModelerState {
-  tree: SDFNodeUI | null;
+interface NodeSelection {
   /** Ordered selection, with selectedNodeId as the explicit primary selection. */
   selectedNodeIds: string[];
   selectedNodeId: string | null;
+}
+
+interface ModelerState extends NodeSelection {
+  tree: SDFNodeUI | null;
   mesh: TriangulatedMesh | null;
   sdfDisplay: SDFDisplayData | null;
   /** Exact immutable tree object that produced sdfDisplay. */
@@ -47,6 +51,7 @@ interface ModelerState {
   // History
   history: (SDFNodeUI | null)[];
   parameterHistory: NamedParameter[][];
+  selectionHistory: NodeSelection[];
   historyIndex: number;
   historyTransaction: {
     tree: SDFNodeUI | null;
@@ -84,7 +89,7 @@ interface ModelerState {
   addPrimitive: (kind: string) => void;
   wrapSelected: (kind: string) => void;
   addChildToSelected: (kind: string) => void;
-  addNodeFromData: (parentId: string | null, nodeData: any) => void;
+  addNodeFromData: (parentId: string | null, nodeData: unknown, options?: { paletteClick?: boolean; slot?: number }) => void;
   setMesh: (mesh: TriangulatedMesh | null) => void;
   setSDFDisplay: (data: SDFDisplayData | null) => void;
   setEvaluating: (v: boolean) => void;
@@ -179,12 +184,19 @@ function commit(
   extra: Partial<ModelerState> = {},
   selectionStillValid = false,
 ): Partial<ModelerState> {
-  const selection = selectionStillValid ? {} : selectionPatch(state, tree, extra);
+  const selection = selectionStillValid
+    ? { selectedNodeId: state.selectedNodeId, selectedNodeIds: state.selectedNodeIds }
+    : selectionPatch(state, tree, extra);
   if (state.historyTransaction) {
     return { ...extra, ...selection, tree };
   }
   let history = state.history.slice(0, state.historyIndex + 1);
   let parameterHistory = (state.parameterHistory ?? [state.namedParameters ?? []]).slice(0, state.historyIndex + 1);
+  // A selection change is not an edit. Capture it just before the next edit
+  // so undo returns to the chosen operand and redo selects the inserted node.
+  // Reuse immutable ID arrays. No copies of trees or expanded-node sets.
+  const selectionHistory = state.selectionHistory.slice(0, state.historyIndex);
+  selectionHistory.push({ selectedNodeId: state.selectedNodeId, selectedNodeIds: state.selectedNodeIds }, selection);
   // Trees are immutable: updateInTree replaces only the edited path. Keeping
   // those references preserves structural sharing, most importantly the large
   // base64 payload on imported-mesh nodes.
@@ -193,6 +205,7 @@ function commit(
   if (history.length > MAX_HISTORY_ENTRIES) {
     history = history.slice(history.length - MAX_HISTORY_ENTRIES);
     parameterHistory = parameterHistory.slice(parameterHistory.length - MAX_HISTORY_ENTRIES);
+    selectionHistory.shift();
   }
   // Clamp the selection to a node that still exists. `surviving` was already
   // doing this for undo and redo, and nothing else did: removing a node took
@@ -206,7 +219,38 @@ function commit(
     tree,
     history,
     parameterHistory,
+    selectionHistory,
     historyIndex: history.length - 1,
+  };
+}
+
+function revealNode(tree: SDFNodeUI | null, id: string | null, expanded: Set<string>) {
+  if (!tree || !id) return expanded;
+  let next = expanded;
+  const visit = (node: SDFNodeUI): boolean => {
+    if (node.id === id) return true;
+    if (!node.children.some(visit)) return false;
+    if (!expanded.has(node.id)) {
+      if (next === expanded) next = new Set(expanded);
+      next.add(node.id);
+    }
+    return true;
+  };
+  visit(tree);
+  return next;
+}
+
+function restoreHistory(state: ModelerState, historyIndex: number) {
+  const tree = state.history[historyIndex];
+  const snapshot = state.selectionHistory[historyIndex];
+  const locked = useTreeUiStore.getState().lockedNodeIds;
+  const selection = selectionPatch(state, tree, {
+    selectedNodeId: snapshot.selectedNodeId,
+    selectedNodeIds: snapshot.selectedNodeIds.filter(id => !locked.has(id)),
+  });
+  return {
+    tree, historyIndex, namedParameters: state.parameterHistory[historyIndex] ?? [],
+    ...selection, expandedNodes: revealNode(tree, selection.selectedNodeId, state.expandedNodes),
   };
 }
 
@@ -293,6 +337,26 @@ function hasRoom(node: SDFNodeUI): boolean {
     || node.children.length < expectedChildren(node.kind);
 }
 
+/** Resolve blank-space drops from the full model, never a filtered search result. */
+export function untargetedPlacement(tree: SDFNodeUI, locked: Set<string>) {
+  const slots: { parent: SDFNodeUI; index: number }[] = [];
+  function visit(node: SDFNodeUI) {
+    if (!node.enabled || node.kind === '_empty' || slots.length > 1) return;
+    for (let index = 0; index < expectedChildren(node.kind); index++) {
+      const child = node.children[index];
+      if (!child || child.kind === '_empty') slots.push({ parent: node, index });
+      else visit(child);
+    }
+  }
+  visit(tree);
+  if (!slots.length) return { kind: 'combine' } as const;
+  if (slots.length > 1) return { kind: 'choose', hint: 'Select an operation or drop on an empty slot.' } as const;
+  const { parent, index } = slots[0];
+  if (locked.has(parent.id)) return { kind: 'choose', hint: 'Unlock the operation to fill its empty slot.' } as const;
+  const role = parent.kind === 'subtract' ? (index === 0 ? 'base' : 'cutter') : 'shape';
+  return { kind: 'fill', parentId: parent.id, hint: `Fill ${role} in ${parent.label || NODE_LABELS[parent.kind]}` } as const;
+}
+
 /**
  * The one way a child gets attached to a parent.
  *
@@ -313,19 +377,21 @@ function hasRoom(node: SDFNodeUI): boolean {
  *
  * Verified as `Attach` in specs/NodeTreeFixed.tla.
  */
-function attachChild(tree: SDFNodeUI, parentId: string, child: SDFNodeUI, mode: CombineMode = 'union'): SDFNodeUI {
+function attachChild(tree: SDFNodeUI, parentId: string, child: SDFNodeUI, mode: CombineMode = 'union', slot?: number): SDFNodeUI {
   const parent = findNode(tree, parentId);
   if (!parent) return tree;
 
-  if (hasRoom(parent)) {
-    return updateInTree(tree, parentId, (node) => {
-      const emptyIdx = node.children.findIndex(c => c.kind === '_empty');
-      if (emptyIdx >= 0) {
-        const updated = [...node.children];
-        updated[emptyIdx] = child;
-        return { ...node, children: updated };
-      }
-      return { ...node, children: [...node.children, child] };
+  if (slot !== undefined || hasRoom(parent)) {
+    const empty = parent.children.findIndex(node => node.kind === '_empty');
+    const index = slot ?? (empty >= 0 ? empty : parent.children.length);
+    if (index < 0 || index >= expectedChildren(parent.kind) ||
+        (parent.children[index] && parent.children[index].kind !== '_empty')) return tree;
+    return updateInTree(tree, parentId, node => {
+      // A cutter dropped first must leave the base of a subtraction vacant.
+      const children = [...node.children];
+      while (children.length < index) children.push(emptySlot());
+      children[index] = child;
+      return { ...node, children };
     });
   }
 
@@ -483,6 +549,7 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
   namedParameters: [],
   history: [null],
   parameterHistory: [[]],
+  selectionHistory: [{ selectedNodeId: null, selectedNodeIds: [] }],
   historyIndex: 0,
   historyTransaction: null,
 
@@ -519,6 +586,7 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
       error: null,
       history: [snapshot],
       parameterHistory: [namedParameters],
+      selectionHistory: [{ selectedNodeId: null, selectedNodeIds: [] }],
       historyIndex: 0,
       historyTransaction: null,
       clipboard: null,
@@ -541,30 +609,7 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
         ? order.slice(Math.min(start, end), Math.max(start, end) + 1) : [id];
     } else selectedNodeIds = [id];
     const primary = id && selectedNodeIds.includes(id) ? id : selectedNodeIds[selectedNodeIds.length - 1] ?? null;
-    if (id) {
-      // Auto-expand ancestors so the selected node is visible in the tree
-      const { tree, expandedNodes } = get();
-      if (tree) {
-        const next = new Set(expandedNodes);
-        let changed = false;
-        const expand = (node: SDFNodeUI): boolean => {
-          if (node.id === id) return true;
-          for (const child of node.children) {
-            if (expand(child)) {
-              if (!next.has(node.id)) { next.add(node.id); changed = true; }
-              return true;
-            }
-          }
-          return false;
-        };
-        expand(tree);
-        if (changed) {
-          set({ selectedNodeId: primary, selectedNodeIds, expandedNodes: next });
-          return;
-        }
-      }
-    }
-    set({ selectedNodeId: primary, selectedNodeIds });
+    set({ selectedNodeId: primary, selectedNodeIds, expandedNodes: revealNode(state.tree, primary, state.expandedNodes) });
   },
 
   updateNodeParams: (id, params) => {
@@ -873,18 +918,10 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
   },
 
   addPrimitive: (kind) => {
-    const { tree } = get();
-    const newNode = createNode(kind);
-    if (!tree) {
-      // First node becomes the root
-      set(commit(get(), newNode, { selectedNodeId: newNode.id }));
-    } else {
-      // Auto-wrap current tree in a union with the new primitive
-      const unionNode = createNode('union', [tree, newNode]);
-      const expanded = new Set(get().expandedNodes);
-      expanded.add(unionNode.id);
-      set(commit(get(), unionNode, { selectedNodeId: newNode.id, expandedNodes: expanded }));
-    }
+    // Keyboard commands use the same slot resolver as untargeted drops.
+    const { tree, selectedNodeId, addNodeFromData } = get();
+    const selected = tree && selectedNodeId ? findNode(tree, selectedNodeId) : null;
+    addNodeFromData(selected && hasRoom(selected) ? selected.id : null, createNode(kind));
   },
 
   wrapSelected: (kind) => {
@@ -937,7 +974,7 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
     set(commit(get(), newTree, { selectedNodeId: child.id, expandedNodes: expanded }));
   },
 
-  addNodeFromData: (targetId, nodeData) => {
+  addNodeFromData: (targetId, nodeData, options) => {
     let validated: SDFNodeUI;
     try {
       const decoded = decodeTree(nodeData, { legacy: true, repairMissingIds: true });
@@ -968,13 +1005,13 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
     // A populated preset or library component is a whole subtree. Wrapping
     // would replace its children and silently destroy the imported geometry.
     const isOp = expectedChildren(newNode.kind) > 0 && newNode.children.length === 0;
-    const mode = useTreeUiStore.getState().combineMode;
+    const { combineMode: mode, lockedNodeIds } = useTreeUiStore.getState();
 
     // Commit plus the expansion bookkeeping this action shares across branches.
     const place = (newTree: SDFNodeUI, selectedId: string, extraExpanded?: string[]) => {
       const expanded = new Set(get().expandedNodes);
       if (extraExpanded) extraExpanded.forEach(id => expanded.add(id));
-      set(commit(get(), newTree, { selectedNodeId: selectedId, expandedNodes: expanded }));
+      set(commit(get(), newTree, { selectedNodeId: selectedId, expandedNodes: revealNode(newTree, selectedId, expanded) }));
     };
 
     // No tree: new node becomes root
@@ -990,21 +1027,31 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
       return tree.id === target.id ? newNode : updateInTree(tree, target.id, () => newNode);
     };
 
-    if (!targetId) {
+    let target = targetId ? findNode(tree, targetId) : null;
+    if (targetId && !target) return;
+    // An explicit drop is authoritative. A palette click can still have
+    // the last inserted leaf selected while its sibling operand is empty.
+    if (!target || (options?.paletteClick && !isOp && !hasRoom(target))) {
+      const placement = untargetedPlacement(tree, lockedNodeIds);
+      if (placement.kind === 'choose') {
+        useModalStore.getState().showToast(placement.hint);
+        return;
+      }
+      if (placement.kind === 'fill') target = findNode(tree, placement.parentId);
+    }
+    if (!target) {
       if (!isOp) {
         const combined = createNode(mode, [tree, newNode]);
         place(combined, newNode.id, [combined.id]);
       } else set({ error: 'Select a shape to wrap first.' });
       return;
     }
-    const target = findNode(tree, targetId);
-    if (!target) return;
+    if (lockedNodeIds.has(target.id)) return;
     if (isOp && !hasRoom(target)) {
       place(wrap(target), newNode.id, [newNode.id]);
     } else {
-      const result = attachChild(tree, targetId, newNode, mode);
-      const parent = findParentOf(result, newNode.id);
-      place(result, newNode.id, [parent?.id ?? targetId]);
+      const result = attachChild(tree, target.id, newNode, mode, options?.slot);
+      if (result !== tree) place(result, newNode.id);
     }
   },
 
@@ -1211,8 +1258,11 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
       set({ historyTransaction: null });
       return;
     }
-    const withoutTransaction = { ...state, historyTransaction: null };
-    set({ ...commit(withoutTransaction, state.tree), historyTransaction: null });
+    const before = { ...state, ...transaction, historyTransaction: null };
+    set(commit(before, state.tree, {
+      historyTransaction: null, namedParameters: state.namedParameters,
+      selectedNodeId: state.selectedNodeId, selectedNodeIds: state.selectedNodeIds,
+    }));
   },
 
   cancelHistoryTransaction: () => {
@@ -1229,23 +1279,16 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
   },
 
   undo: () => {
-    const { historyIndex, history, parameterHistory } = get();
-    if (historyIndex > 0) {
-      const newIndex = historyIndex - 1;
-      const restored = history[newIndex];
-      const selection = selectionPatch(get(), restored, {});
-      set({ tree: restored, namedParameters: parameterHistory[newIndex] ?? [], historyIndex: newIndex, ...selection });
-    }
+    const state = get();
+    // A drag owns its pre-edit snapshot until pointer release or cancellation.
+    if (state.historyTransaction) return;
+    if (state.historyIndex > 0) set(restoreHistory(state, state.historyIndex - 1));
   },
 
   redo: () => {
-    const { historyIndex, history, parameterHistory } = get();
-    if (historyIndex < history.length - 1) {
-      const newIndex = historyIndex + 1;
-      const restored = history[newIndex];
-      const selection = selectionPatch(get(), restored, {});
-      set({ tree: restored, namedParameters: parameterHistory[newIndex] ?? [], historyIndex: newIndex, ...selection });
-    }
+    const state = get();
+    if (state.historyTransaction) return;
+    if (state.historyIndex < state.history.length - 1) set(restoreHistory(state, state.historyIndex + 1));
   },
 
   toJSON: () => {

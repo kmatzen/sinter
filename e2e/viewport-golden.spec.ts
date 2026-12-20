@@ -217,6 +217,31 @@ test.describe('Viewport golden images', () => {
     }
   });
 
+  test('a flush cutter opens the plate in both the preview and pick buffer', async ({ page }) => {
+    await enterModeler(page);
+    const plate = (height: number) => node('subtract', { smooth: 0 }, [
+      node('box', { width: 50, height: 30, depth: 50 }),
+      node('cylinder', { radius: 15, height }),
+    ]);
+    const top = { el: 90, az: 0 };
+    const depth = () => page.evaluate(async () => {
+      const pass = (window as any).__ENGINE_REF__.outlinePass;
+      return { center: await pass.readDepthAt(0.5, 0.5), rim: await pass.readDepthAt(0.72, 0.5) };
+    });
+    const png = await renderScene(page, plate(30), top);
+    const open = await depth();
+    expect(open.center).toBeGreaterThanOrEqual(1 - 1e-6);
+    expect(open.rim).toBeLessThan(1 - 1e-6);
+
+    // A slightly shorter cutter leaves a genuine 0.05 mm skin on each side.
+    // A blanket rule rejecting subpixel surfaces would lose it.
+    await renderScene(page, plate(29.9), top);
+    expect((await depth()).center).toBeLessThan(1 - 1e-6);
+    await renderScene(page, node('scale', { x: 0.1, y: 0.1, z: 0.1 }, [plate(30)]), top);
+    expect((await depth()).center).toBeGreaterThanOrEqual(1 - 1e-6);
+    expect(png).toMatchSnapshot('flush-cutter.png', { threshold: 0.08, maxDiffPixelRatio: 0.005 });
+  });
+
   /**
    * The highlight that marks a subtree the evaluator flagged. It is drawn by a
    * separate `sdfWarn` function compiled into the fragment shader, so it is

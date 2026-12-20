@@ -40,7 +40,8 @@ export function ShortcutOverlay() {
 
   return (
     <div className="absolute inset-0 flex items-center justify-center z-50 pointer-events-none">
-      <div ref={surface} role="dialog" aria-modal="true" aria-labelledby="shortcut-title" className="bg-zinc-900/95 border border-zinc-700 rounded-lg p-5 pointer-events-auto shadow-2xl">
+      <div ref={surface} role="dialog" aria-modal="true"
+           onKeyDown={(event) => { if (event.key === '?') { event.preventDefault(); close(); } }} aria-labelledby="shortcut-title" className="bg-zinc-900/95 border border-zinc-700 rounded-lg p-5 pointer-events-auto shadow-2xl">
         <div className="flex items-center justify-between mb-3">
           <h3 id="shortcut-title" className="text-sm font-medium text-zinc-200">Keyboard Shortcuts</h3>
           <button onClick={close} aria-label="Close keyboard shortcuts" className="text-zinc-300 hover:text-zinc-300 text-xs">

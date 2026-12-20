@@ -189,6 +189,21 @@ describe('removeDegenerateTriangles', () => {
 });
 
 describe('projectVerticesToSurface', () => {
+  it('resolves the nearer wall when the gradient spans both sides of a narrow gap', () => {
+    const gap: SDFNode = {
+      kind: 'union', k: 0,
+      a: { kind: 'halfSpace', axis: 'x', position: -0.05, flip: false },
+      b: { kind: 'halfSpace', axis: 'x', position: 0.05, flip: true },
+    };
+    const mesh: MeshResult = {
+      positions: new Float32Array([0.0001, 0, 0, -0.0001, 0, 0]),
+      normals: new Float32Array(6), indices: new Uint32Array(0),
+    };
+    const projected = projectVerticesToSurface(mesh, gap, 0.1);
+    expect(projected.positions[0]).toBeCloseTo(0.05, 6);
+    expect(projected.positions[3]).toBeCloseTo(-0.05, 6);
+  });
+
   const bbox: BBox = { min: [-8, -8, -8], max: [8, 8, 8] };
 
   it('pulls sphere vertices onto the exact isosurface', () => {

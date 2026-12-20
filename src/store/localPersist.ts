@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import { v4 as uuid } from 'uuid';
 import { openBrowserDB, LOCAL_BACKUP_STORE } from '../storage/browserDb';
 import { useModelerStore } from './modelerStore';
 import { ensureConsent, hasConsent } from './consent';
@@ -15,22 +16,29 @@ const PREVIOUS_KEY = 'previous';
 export interface LocalBackupRecord {
   json: string;
   savedAt: string;
+  /** Pre-revision records use savedAt until their first successful replacement. */
+  revision?: string;
   /** Written only after trusted construction/full validation; restore validates again. */
   validated?: true;
 }
 
+// A clear removes both documents but leaves a revision. An old tab that
+// originally saw an empty database must still notice a create-then-delete.
+type ClearedBackup = { cleared: true; revision: string };
+type Revision = string | null;
+
 export interface LocalBackupSlots {
-  current: LocalBackupRecord | null;
+  current: LocalBackupRecord | ClearedBackup | null;
   previous: LocalBackupRecord | null;
 }
 
 export interface LocalBackupBackend {
   read(): Promise<LocalBackupSlots>;
-  write(record: LocalBackupRecord): Promise<void>;
-  clear(): Promise<void>;
+  write(record: LocalBackupRecord, expected: Revision): Promise<void>;
+  clear(expected: Revision, revision: string): Promise<void>;
 }
 
-type BackupStatus = 'idle' | 'saving' | 'saved' | 'failed';
+type BackupStatus = 'idle' | 'saving' | 'saved' | 'failed' | 'conflict';
 interface LocalBackupState {
   status: BackupStatus;
   error: string | null;
@@ -48,6 +56,55 @@ function requestResult<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+class LocalBackupConflict extends Error {
+  constructor(message = 'Another tab changed the browser backup. Your edits here are unsaved.') {
+    super(message);
+  }
+}
+
+function isCleared(current: LocalBackupSlots['current']): current is ClearedBackup {
+  return Boolean(current && typeof current === 'object' && 'cleared' in current && current.cleared);
+}
+
+function revisionOf(current: LocalBackupSlots['current']): Revision {
+  if (!current) return null;
+  if (isCleared(current)) return current.revision;
+  return current.revision ?? `legacy:${current.savedAt}`;
+}
+
+export function assertBackupRevision(current: LocalBackupSlots['current'], expected: Revision): void {
+  if (revisionOf(current) !== expected) throw new LocalBackupConflict();
+}
+
+// IndexedDB serializes readwrite transactions across tabs. The comparison and
+// both slot changes must be in the same transaction, including on deletion.
+async function replaceBackup(next: LocalBackupRecord | ClearedBackup, expected: Revision): Promise<void> {
+  const db = await openBrowserDB();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(LOCAL_BACKUP_STORE, 'readwrite');
+    const store = tx.objectStore(LOCAL_BACKUP_STORE);
+    const getCurrent = store.get(CURRENT_KEY);
+    getCurrent.onsuccess = () => {
+      try {
+        const current: LocalBackupSlots['current'] = getCurrent.result ?? null;
+        assertBackupRevision(current, expected);
+        if (isCleared(next)) {
+          store.delete(PREVIOUS_KEY);
+        } else if (current && !isCleared(current) && validForRotation(current)) {
+          // Never rotate a corrupt record over the last recoverable copy.
+          store.put(current, PREVIOUS_KEY);
+        }
+        store.put(next, CURRENT_KEY);
+      } catch (error) {
+        tx.abort();
+        reject(error);
+      }
+    };
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new Error('Local backup transaction was aborted'));
+  });
+}
+
 const indexedDBBackend: LocalBackupBackend = {
   async read() {
     const db = await openBrowserDB();
@@ -58,43 +115,13 @@ const indexedDBBackend: LocalBackupBackend = {
       requestResult(store.get(PREVIOUS_KEY)),
     ]);
     return {
-      current: (current as LocalBackupRecord | undefined) ?? null,
+      current: (current as LocalBackupSlots['current']) ?? null,
       previous: (previous as LocalBackupRecord | undefined) ?? null,
     };
   },
 
-  async write(record) {
-    const db = await openBrowserDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(LOCAL_BACKUP_STORE, 'readwrite');
-      const store = tx.objectStore(LOCAL_BACKUP_STORE);
-      const getCurrent = store.get(CURRENT_KEY);
-      getCurrent.onsuccess = () => {
-        const current = getCurrent.result as LocalBackupRecord | undefined;
-        // Only advance a known-good snapshot. A corrupt current value must not
-        // overwrite the last recoverable copy.
-        if (current && validForRotation(current)) store.put(current, PREVIOUS_KEY);
-        store.put(record, CURRENT_KEY);
-      };
-      getCurrent.onerror = () => tx.abort();
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Local backup transaction failed'));
-      tx.onabort = () => reject(tx.error ?? new Error('Local backup transaction was aborted'));
-    });
-  },
-
-  async clear() {
-    const db = await openBrowserDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(LOCAL_BACKUP_STORE, 'readwrite');
-      const store = tx.objectStore(LOCAL_BACKUP_STORE);
-      store.delete(CURRENT_KEY);
-      store.delete(PREVIOUS_KEY);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error ?? new Error('Could not clear local backup'));
-      tx.onabort = () => reject(tx.error ?? new Error('Could not clear local backup'));
-    });
-  },
+  write: replaceBackup,
+  clear: (expected, revision) => replaceBackup({ cleared: true, revision }, expected),
 };
 
 let backend: LocalBackupBackend = indexedDBBackend;
@@ -102,6 +129,26 @@ let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let unsubscribers: (() => void)[] = [];
 let consentRequested = false;
 let startGeneration = 0;
+// Only a restore or a successful commit advances this tab's base. Reading the
+// project list or downloading a backup must never authorize a later overwrite.
+let baseRevision: Revision = null;
+let pendingMutation = Promise.resolve();
+// Changes before a debounce fires count too. Completing an older transaction
+// cannot mark those unsaved edits as saved or authorize deleting their draft.
+let editVersion = 0;
+
+function commit(record: LocalBackupRecord | null): Promise<void> {
+  // A second save from this tab must use the *committed* revision of the first.
+  const mutation = pendingMutation.then(async () => {
+    if (useLocalBackupStore.getState().status === 'conflict') throw new LocalBackupConflict();
+    const revision = uuid();
+    if (record) await backend.write({ ...record, revision }, baseRevision);
+    else await backend.clear(baseRevision, revision);
+    baseRevision = revision;
+  });
+  pendingMutation = mutation.catch(() => {});
+  return mutation;
+}
 
 function parseProject(json: string): { projectName?: string; tree?: unknown } | null {
   try {
@@ -136,20 +183,22 @@ function failureMessage(error: unknown): string {
   return `Local backup failed: ${detail}. Free browser storage or download the project now.`;
 }
 
-async function bestRecord(): Promise<{ record: LocalBackupRecord | null; recovered: boolean }> {
-  const slots = await backend.read();
-  if (slots.current && parseProject(slots.current.json)) return { record: slots.current, recovered: false };
-  if (slots.previous && parseProject(slots.previous.json)) return { record: slots.previous, recovered: true };
+function reportFailure(error: unknown) {
+  if (error instanceof LocalBackupConflict) {
+    useLocalBackupStore.setState({ status: 'conflict', error: error.message });
+  } else {
+    useLocalBackupStore.setState({ status: 'failed', error: failureMessage(error) });
+  }
+}
+
+function bestRecord({ current, previous }: LocalBackupSlots) {
+  if (isCleared(current)) return { record: null, recovered: false };
+  if (current && parseProject(current.json)) return { record: current, recovered: false };
+  if (previous && parseProject(previous.json)) return { record: previous, recovered: true };
   return { record: null, recovered: false };
 }
 
-export async function saveToLocal(): Promise<boolean> {
-  if (!hasConsent()) {
-    if (consentRequested) return false;
-    consentRequested = true;
-    const granted = await ensureConsent('local');
-    if (!granted) return false;
-  }
+export function currentProjectJSON(): string {
   const model = useModelerStore.getState();
   const viewport = useViewportStore.getState();
   const configuration = useConfigurationStore.getState();
@@ -157,7 +206,7 @@ export async function saveToLocal(): Promise<boolean> {
   // the complete project via toJSON(), parsed that string back into an object,
   // then serialized it a second time. Imported-mesh payloads made all three
   // simultaneous copies large enough to cause visible GC pauses.
-  const json = JSON.stringify({
+  return JSON.stringify({
     version: 2,
     projectName: model.projectName,
     tree: model.tree,
@@ -173,84 +222,167 @@ export async function saveToLocal(): Promise<boolean> {
     configurations: configuration.configurations,
     activeConfigurationId: configuration.activeId,
   });
-  useLocalBackupStore.setState({ status: 'saving', error: null });
+}
+
+export async function saveToLocal(): Promise<boolean> {
+  if (useLocalBackupStore.getState().status === 'conflict') return false;
+  if (!hasConsent()) {
+    if (consentRequested) return false;
+    consentRequested = true;
+    const granted = await ensureConsent('local');
+    if (!granted) return false;
+  }
   try {
-    const savedAt = new Date().toISOString();
-    await backend.write({ json, savedAt, validated: true });
-    useLocalBackupStore.setState({ status: 'saved', error: null, lastSavedAt: savedAt });
+    await writeBackup();
     return true;
-  } catch (error) {
-    useLocalBackupStore.setState({ status: 'failed', error: failureMessage(error) });
+  } catch {
     return false;
   }
 }
 
-export async function readLocalBackupJSON(): Promise<string | null> {
+async function readDraft() {
   try {
-    const { record } = await bestRecord();
-    return record?.json ?? legacyRecord()?.json ?? null;
-  } catch {
-    return legacyRecord()?.json ?? null;
+    const slots = await backend.read();
+    const result = bestRecord(slots);
+    if (result.record || isCleared(slots.current)) return { ...result, revision: revisionOf(slots.current) };
+  } catch { /* A legacy copy may still be available without IndexedDB. */ }
+  return { record: legacyRecord(), recovered: false, revision: undefined };
+}
+
+export async function readLocalBackupJSON(): Promise<string | null> {
+  return (await readDraft()).record?.json ?? null;
+}
+
+function markRestored(record: LocalBackupRecord, recovered: boolean) {
+  useLocalBackupStore.setState({
+    status: 'saved',
+    error: recovered ? 'Recovered the previous valid local backup.' : null,
+    lastSavedAt: record.savedAt,
+  });
+}
+
+/** Only explicitly opening the draft can adopt a new base in the editor. */
+export async function openLocalBackup(apply: (json: string) => void): Promise<void> {
+  const version = editVersion;
+  // Drain earlier commits before reading. Do not let a queued stale write
+  // borrow the revision of the document about to replace it.
+  await pendingMutation;
+  const { record, revision, recovered } = await readDraft();
+  if (!record) throw new Error('This browser draft is no longer available');
+  if (version !== editVersion) throw new Error('The project changed while opening the draft. Try again.');
+  apply(record.json);
+  if (revision !== undefined) {
+    // Loading synchronously updates several stores. These are not new edits.
+    cancelScheduledSave();
+    editVersion++;
+    baseRevision = revision;
+    markRestored(record, recovered);
   }
 }
 
-export async function loadFromLocal(): Promise<boolean> {
+/** Remove only the draft that was uploaded, preserving any newer edits. */
+export async function readLocalBackupForMove() {
+  const version = editVersion;
+  const { status } = useLocalBackupStore.getState();
+  const canRemove = !debounceTimer && (status === 'saved' || status === 'idle');
+  const { record, revision } = await readDraft();
+  if (!record) return null;
+  return {
+    json: record.json,
+    async removeIfUnchanged(): Promise<boolean> {
+      if (!canRemove || version !== editVersion || revision !== baseRevision) return false;
+      try {
+        // The IndexedDB revision check also guards a concurrent cross-tab write.
+        await deleteLocalBackup();
+        return true;
+      } catch {
+        // The cloud copy already exists. deleteLocalBackup reports the cause.
+        return false;
+      }
+    },
+  };
+}
+
+function restoreProject(record: LocalBackupRecord) {
+  const decoded = decodeProjectDocument(JSON.parse(record.json));
+  const active = decoded.configurations.find((item) => item.id === decoded.activeConfigurationId);
+  useModelerStore.getState().fromJSON(record.json);
+  useModelerStore.getState().resetDocument(decoded.tree, decoded.projectName, parametersForConfiguration(decoded.parameters, active));
+  useConfigurationStore.getState().reset(decoded.configurations, decoded.activeConfigurationId, decoded.parameters);
+}
+
+export async function loadFromLocal(canRestore = () => true): Promise<boolean> {
+  const generation = startGeneration;
   try {
-    let { record, recovered } = await bestRecord();
-    if (!record) {
+    const slots = await backend.read();
+    if (generation !== startGeneration) return false;
+    let { record, recovered } = bestRecord(slots);
+    baseRevision = revisionOf(slots.current);
+    if (!record && !isCleared(slots.current)) {
       const legacy = legacyRecord();
       if (legacy) {
-        await backend.write(legacy);
+        await commit(legacy);
         localStorage.removeItem(LEGACY_STORAGE_KEY);
+        if (generation !== startGeneration) return false;
         record = legacy;
       }
     }
-    if (!record) return false;
-    const decoded = decodeProjectDocument(JSON.parse(record.json));
-    useModelerStore.getState().fromJSON(record.json);
-    useModelerStore.getState().resetDocument(decoded.tree, decoded.projectName, parametersForConfiguration(decoded.parameters, decoded.configurations.find((item) => item.id === decoded.activeConfigurationId)));
-    useConfigurationStore.getState().reset(decoded.configurations, decoded.activeConfigurationId, decoded.parameters);
-    useLocalBackupStore.setState({
-      status: 'saved',
-      error: recovered ? 'Recovered the previous valid local backup.' : null,
-      lastSavedAt: record.savedAt,
-    });
+    if (!record) {
+      useLocalBackupStore.setState({ status: 'idle', error: null, lastSavedAt: null });
+      return false;
+    }
+    if (!canRestore()) throw new LocalBackupConflict('A browser backup was found after you started editing. Your edits here are unsaved.');
+    restoreProject(record);
+    markRestored(record, recovered);
     return true;
   } catch (error) {
-    // If migration storage fails, the legacy value remains untouched and can
-    // still recover the session now and on a later attempt.
-    const legacy = legacyRecord();
-    if (legacy) {
-      const decoded = decodeProjectDocument(JSON.parse(legacy.json));
-      useModelerStore.getState().fromJSON(legacy.json);
-      useModelerStore.getState().resetDocument(decoded.tree, decoded.projectName, parametersForConfiguration(decoded.parameters, decoded.configurations.find((item) => item.id === decoded.activeConfigurationId)));
-      useConfigurationStore.getState().reset(decoded.configurations, decoded.activeConfigurationId, decoded.parameters);
-    }
-    useLocalBackupStore.setState({ status: 'failed', error: failureMessage(error) });
+    if (generation !== startGeneration) return false;
+    // If migration storage fails, keep the legacy value for the next attempt.
+    const legacy = canRestore() && !(error instanceof LocalBackupConflict) ? legacyRecord() : null;
+    if (legacy) restoreProject(legacy);
+    reportFailure(error);
     return legacy !== null;
   }
 }
 
+function cancelScheduledSave() {
+  if (debounceTimer) clearTimeout(debounceTimer);
+  debounceTimer = null;
+}
+
 export async function writeLocalBackupJSON(json: string): Promise<void> {
   if (!parseProject(json)) throw new Error('Local project data is invalid');
+  cancelScheduledSave();
+  await writeBackup(json);
+}
+
+async function writeBackup(json?: string): Promise<void> {
+  if (useLocalBackupStore.getState().status === 'conflict') throw new LocalBackupConflict();
+  const version = ++editVersion;
   const savedAt = new Date().toISOString();
   useLocalBackupStore.setState({ status: 'saving', error: null });
   try {
-    await backend.write({ json, savedAt, validated: true });
-    useLocalBackupStore.setState({ status: 'saved', error: null, lastSavedAt: savedAt });
+    await commit({ json: json ?? currentProjectJSON(), savedAt, validated: true });
+    if (version === editVersion) {
+      useLocalBackupStore.setState({ status: 'saved', error: null, lastSavedAt: savedAt });
+    } else {
+      useLocalBackupStore.setState({ lastSavedAt: savedAt });
+    }
   } catch (error) {
-    useLocalBackupStore.setState({ status: 'failed', error: failureMessage(error) });
+    reportFailure(error);
     throw error;
   }
 }
 
 export async function deleteLocalBackup(): Promise<void> {
+  editVersion++;
+  cancelScheduledSave();
   try {
-    await backend.clear();
+    await commit(null);
     try { localStorage.removeItem(LEGACY_STORAGE_KEY); } catch { /* legacy cleanup is best effort */ }
     useLocalBackupStore.setState({ status: 'idle', error: null, lastSavedAt: null });
   } catch (error) {
-    useLocalBackupStore.setState({ status: 'failed', error: failureMessage(error) });
+    reportFailure(error);
     throw error;
   }
 }
@@ -258,11 +390,25 @@ export async function deleteLocalBackup(): Promise<void> {
 export async function startLocalAutoSave(write: () => Promise<unknown> = saveToLocal): Promise<void> {
   if (unsubscribers.length) return;
   const generation = ++startGeneration;
-  await loadFromLocal();
-  if (generation !== startGeneration || unsubscribers.length) return;
+  // Subscribe before the asynchronous read. A fast edit during startup must
+  // neither be replaced by a late restore nor disappear from the save queue.
+  let restoring = true;
+  let editedDuringRestore = false;
   const schedule = () => {
+    editVersion++;
+    if (restoring) {
+      editedDuringRestore = true;
+      return;
+    }
+    const { status } = useLocalBackupStore.getState();
+    if (status === 'conflict') return;
+    // Don't leave “Saved locally” on screen during a pending debounce.
+    if (status === 'saved' && hasConsent()) useLocalBackupStore.setState({ status: 'saving' });
     if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => { void write(); }, 1000);
+    debounceTimer = setTimeout(() => {
+      debounceTimer = null;
+      void write();
+    }, 1000);
   };
   const unsubModeler = useModelerStore.subscribe((state, previous) => {
     // Only fields serialized by toJSON should reset the backup timer. Worker
@@ -282,18 +428,24 @@ export async function startLocalAutoSave(write: () => Promise<unknown> = saveToL
   const unsubComponents = useProjectComponentStore.subscribe(schedule);
   const unsubConfigurations = useConfigurationStore.subscribe(schedule);
   unsubscribers = [unsubModeler, unsubViewport, unsubComponents, unsubConfigurations];
+  const restored = await loadFromLocal(() => !editedDuringRestore);
+  restoring = false;
+  if (generation === startGeneration && !restored && editedDuringRestore) schedule();
 }
 
 export function stopLocalAutoSave() {
   startGeneration++;
   unsubscribers.forEach((unsubscribe) => unsubscribe());
   unsubscribers = [];
-  if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+  cancelScheduledSave();
 }
 
 /** Test seam for deterministic quota, corruption, and migration coverage. */
 export function setLocalBackupBackendForTests(replacement: LocalBackupBackend | null): void {
   backend = replacement ?? indexedDBBackend;
   consentRequested = false;
+  baseRevision = null;
+  editVersion = 0;
+  pendingMutation = Promise.resolve();
   useLocalBackupStore.setState({ status: 'idle', error: null, lastSavedAt: null });
 }

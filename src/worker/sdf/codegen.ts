@@ -14,6 +14,7 @@ let paramSourceIds: string[] = [];
 let textures: TextureData[] = [];
 let helperFunctions: string[] = [];
 let helperCounter = 0;
+let sharpCutCount = 0;
 let hotSourceIds: Set<string> | null = null;
 let currentSourceId: string | undefined;
 
@@ -74,6 +75,17 @@ function g(n: number): string {
   return n.toFixed(6);
 }
 
+// Where the two signed distances coincide, max(a, -b) is abs(a). A
+// ray can touch zero there without entering any solid. Keep the exact field
+// for exports and modifiers, but let the marcher recognize those contacts.
+const SHARP_CUT = `
+#define SINTER_SHARP_CUT
+float cutContact = 1e30;
+float sharpCut(float a, float b) {
+  if (a == b) cutContact = min(cutContact, abs(a));
+  return max(a, -b);
+}`;
+
 /**
  * #89 measured a 10–14% GPU regression guarding cheap operands. Reserve
  * divergence for expensive static branches. A live uniform can move its
@@ -85,13 +97,15 @@ function emitSharpBoolean(node: Extract<SDFNode, { kind: 'union' | 'subtract' }>
   const start = paramIndex;
   const body: string[] = [];
   const b = emitNode(node.b, p, body);
-  const combine = node.kind === 'union' ? `min(${a}, ${b})` : `max(${a}, -${b})`;
+  if (node.kind === 'subtract' && sharpCutCount++ === 0) helperFunctions.push(SHARP_CUT);
+  const combine = node.kind === 'union' ? `min(${a}, ${b})` : `sharpCut(${a}, ${b})`;
   const guard = start === paramIndex ? pruningBox(node.b) : null;
   if (!guard || guard.cost < 24) {
     lines.push(...body, `float ${result} = ${combine};`);
     return result;
   }
-  const threshold = node.kind === 'union' ? a : `-${a}`;
+  // Evaluate possible flush contacts on the outside of the stock too.
+  const threshold = node.kind === 'union' ? a : `abs(${a})`;
   lines.push(`float ${result} = ${a};`);
   beginGuard(guard, p, threshold, result, lines);
   lines.push(...body, `  ${result} = ${combine};`, '}');
@@ -776,8 +790,16 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
       const r10=up(m10), r11=up(m11), r12=up(m12);
       const r20=up(m20), r21=up(m21), r22=up(m22);
       lines.push(`${tp} = vec3(${r00}*${tp}.x + ${r01}*${tp}.y + ${r02}*${tp}.z, ${r10}*${tp}.x + ${r11}*${tp}.y + ${r12}*${tp}.z, ${r20}*${tp}.x + ${r21}*${tp}.y + ${r22}*${tp}.z);`);
+      const start = lines.length;
+      const cuts = sharpCutCount;
       const child = emitNode(node.child, tp, lines);
       const ms = up(values[15]);
+      if (sharpCutCount !== cuts) {
+        // Compare the contact against the hit threshold in world units.
+        // Only distances measured inside this transform get its scale.
+        lines.splice(start, 0, `float prevCut_${result} = cutContact; cutContact = 1e30;`);
+        lines.push(`cutContact = min(prevCut_${result}, cutContact * ${ms});`);
+      }
       lines.push(`float ${result} = ${child} * ${ms};`);
       return result;
     }
@@ -953,6 +975,7 @@ export function generateSDFFunction(root: SDFNode, options?: { hotSourceIds?: It
   textures = [];
   helperFunctions = [];
   helperCounter = 0;
+  sharpCutCount = 0;
   glyphHelpersEmitted = false;
   meshHelpersEmitted = false;
   hotSourceIds = options?.hotSourceIds ? new Set(options.hotSourceIds) : null;

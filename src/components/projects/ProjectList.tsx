@@ -4,7 +4,11 @@ import { useModalStore } from '../../store/modalStore';
 import { useAuthStore, getCurrentProvider } from '../../store/authStore';
 import { useProjectStore, deleteCloudProject, loadThumbnail, requestDocumentReplacement } from '../../store/projectStore';
 import { getStorageProvider, type ProviderName, type ProjectMeta } from '../../storage';
-import { deleteLocalBackup, readLocalBackupJSON, useLocalBackupStore, writeLocalBackupJSON } from '../../store/localPersist';
+import { deleteLocalCopy, listLocalCopies, readLocalCopy, type LocalCopy } from '../../storage/localCopies';
+import {
+  deleteLocalBackup, openLocalBackup, readLocalBackupForMove, readLocalBackupJSON,
+  useLocalBackupStore, writeLocalBackupJSON,
+} from '../../store/localPersist';
 import { encodeTransferredProject, moveCloudProjectToLocal } from '../../storage/projectTransfer';
 import { decodeProjectDocument } from '../../types/documentDecoder';
 import { useDialogFocus } from '../ui/useDialogFocus';
@@ -15,13 +19,7 @@ interface CloudProject extends ProjectMeta {
   thumbnail: string | null;
 }
 
-interface LocalProject {
-  id: string;
-  name: string;
-  thumbnail: null;
-  updated_at: string;
-  source: 'local';
-}
+const DRAFT = 'local_default';
 
 interface Props {
   onClose: () => void;
@@ -29,26 +27,27 @@ interface Props {
   onImport?: () => void;
 }
 
-async function getLocalProjects(): Promise<LocalProject[]> {
-  const json = await readLocalBackupJSON();
-  if (!json) return [];
-  try {
-    const data = decodeProjectDocument(JSON.parse(json));
-    return [{
-      id: 'local_default',
-      name: data.projectName || 'Untitled',
-      thumbnail: null,
-      updated_at: useLocalBackupStore.getState().lastSavedAt ?? new Date().toISOString(),
-      source: 'local',
-    }];
-  } catch {
-    return [];
+async function getLocalProjects(): Promise<LocalCopy[]> {
+  const [json, copies] = await Promise.all([
+    readLocalBackupJSON(),
+    listLocalCopies().catch(() => [] as LocalCopy[]), // Legacy draft can still open without IndexedDB.
+  ]);
+  if (json) {
+    try {
+      const data = decodeProjectDocument(JSON.parse(json));
+      copies.unshift({
+        id: DRAFT,
+        name: data.projectName || 'Untitled',
+        savedAt: useLocalBackupStore.getState().lastSavedAt ?? new Date().toISOString(),
+      });
+    } catch { /* A corrupted autosave must not hide independent copies. */ }
   }
+  return copies;
 }
 
 export function ProjectList({ onClose, onLoaded, onImport }: Props) {
   const [cloudProjects, setCloudProjects] = useState<CloudProject[]>([]);
-  const [localProjectList, setLocalProjectList] = useState<LocalProject[]>([]);
+  const [localProjectList, setLocalProjectList] = useState<LocalCopy[]>([]);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
   const user = useAuthStore((s) => s.user);
@@ -112,15 +111,14 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
     }
   });
 
-  const selectLocal = (_p: LocalProject) => requestDocumentReplacement(async () => {
-    // Local project is already loaded by startLocalAutoSave on app boot.
-    // Selecting it just clears any cloud project state.
+  const selectLocal = (p: LocalCopy) => requestDocumentReplacement(async () => {
     try {
-      const raw = await readLocalBackupJSON();
-      if (raw) {
+      const open = (raw: string) => {
         const data = decodeProjectDocument(JSON.parse(raw));
         loadLocalDocument(data.projectName || 'Untitled', data.tree, data.parameters, data.views, data.measurements, data.units, data.components, data.configurations, data.activeConfigurationId);
-      }
+      };
+      if (p.id === DRAFT) await openLocalBackup(open);
+      else open(await readLocalCopy(p.id));
     } catch (error) {
       showToast(error instanceof Error ? error.message : 'Local backup could not be opened');
       return;
@@ -144,15 +142,21 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
     );
   };
 
-  const handleDeleteLocal = async (id: string, e: React.MouseEvent) => {
+  const handleDeleteLocal = (p: LocalCopy, e: React.MouseEvent) => {
     e.stopPropagation();
-    try {
-      if (id === 'local_default') await deleteLocalBackup();
-      setLocalProjectList(await getLocalProjects());
-      showToast('Deleted from browser');
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Local delete failed');
-    }
+    useModalStore.getState().showConfirm(
+      `Delete the ${p.id === DRAFT ? 'draft' : 'local copy'} of “${p.name}” from this browser?`,
+      async () => {
+        try {
+          if (p.id === DRAFT) await deleteLocalBackup();
+          else await deleteLocalCopy(p.id);
+          setLocalProjectList(await getLocalProjects());
+          showToast('Deleted from browser');
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : 'Local delete failed');
+        }
+      },
+    );
   };
 
   const handleDownloadCloud = async (p: CloudProject, e: React.MouseEvent) => {
@@ -212,10 +216,10 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
       showToast('Sign in to enable cloud storage');
       return;
     }
-    const legacy = await readLocalBackupJSON();
-    if (!legacy) return;
+    const draft = await readLocalBackupForMove();
+    if (!draft) return;
     let data;
-    try { data = decodeProjectDocument(JSON.parse(legacy)); } catch { return; }
+    try { data = decodeProjectDocument(JSON.parse(draft.json)); } catch { return; }
     try {
       const accessToken = await useAuthStore.getState().getAccessToken();
       const storage = getStorageProvider(provider);
@@ -233,7 +237,7 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
         configurations: data.configurations,
         activeConfigurationId: data.activeConfigurationId,
       });
-      await deleteLocalBackup();
+      const moved = await draft.removeIfUnchanged();
       setLocalProjectList(await getLocalProjects());
       setCloudProjects((prev) => [
         {
@@ -247,7 +251,9 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
         },
         ...prev,
       ]);
-      showToast(`Moved "${name}" to cloud`);
+      showToast(moved
+        ? `Moved "${name}" to cloud`
+        : `Copied "${name}" to cloud. The browser draft was kept.`);
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Move failed');
     }
@@ -299,16 +305,16 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
                      style={{ background: 'transparent' }}
                      onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-hover)'}
                      onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}>
-                  <button onClick={() => selectLocal(p)} aria-label={`Open ${p.name} from browser storage`} className="flex flex-1 min-w-0 items-center gap-3 text-left">
+                  <button onClick={() => selectLocal(p)} aria-label={p.id === DRAFT ? `Open ${p.name} from browser storage` : `Open ${p.name} local copy`} className="flex flex-1 min-w-0 items-center gap-3 text-left">
                   <div className="w-10 h-10 rounded flex items-center justify-center text-xs shrink-0"
                        style={{ background: 'var(--bg-elevated)', color: 'var(--text-muted)' }}>3D</div>
                   <div className="flex-1 min-w-0">
                     <div className="text-sm truncate" style={{ color: 'var(--text-primary)' }}>{p.name}</div>
-                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>Stored in browser &middot; {formatDate(p.updated_at)}</div>
+                    <div className="text-[10px]" style={{ color: 'var(--text-muted)' }}>{p.id === DRAFT ? 'Browser draft' : 'Local copy'} &middot; {formatDate(p.savedAt)}</div>
                   </div>
                   </button>
-                  <div className="flex gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity">
-                    {user && (
+                  <div className="flex gap-1 group-hover-actions">
+                    {user && p.id === DRAFT && (
                       <button onClick={handleMoveToCloud}
                               className="text-[11px] px-2 py-1 rounded flex items-center gap-1"
                               style={{ background: 'var(--accent-subtle)', color: 'var(--accent)' }}
@@ -316,10 +322,10 @@ export function ProjectList({ onClose, onLoaded, onImport }: Props) {
                         <span>&#x2191;</span> Cloud
                       </button>
                     )}
-                    <button onClick={(e) => handleDeleteLocal(p.id, e)}
-                            className="text-[11px] px-2 py-1 rounded"
+                    <button onClick={(e) => handleDeleteLocal(p, e)}
+                            className="text-[11px] px-2 py-1 rounded tap"
                             style={{ color: 'var(--accent-red)' }}
-                            title="Delete from browser">
+                            aria-label={`Delete ${p.name} ${p.id === DRAFT ? 'draft' : 'local copy'}`} title="Delete from browser">
                       &#x2715;
                     </button>
                   </div>
