@@ -279,9 +279,9 @@ export function projectVerticesToSurface(
   const positions = new Float32Array(mesh.positions);
   const normals = new Float32Array(mesh.normals);
   const numVerts = positions.length / 3;
-  const eps = Math.max(maxDisplacement * 0.01, 1e-6);
+  const step = Math.max(maxDisplacement * 0.01, 1e-6);
 
-  const grad = (p: Vec3): Vec3 => [
+  const grad = (p: Vec3, eps = step): Vec3 => [
     evaluateSDF(sdf, [p[0] + eps, p[1], p[2]]) - evaluateSDF(sdf, [p[0] - eps, p[1], p[2]]),
     evaluateSDF(sdf, [p[0], p[1] + eps, p[2]]) - evaluateSDF(sdf, [p[0], p[1] - eps, p[2]]),
     evaluateSDF(sdf, [p[0], p[1], p[2] + eps]) - evaluateSDF(sdf, [p[0], p[1], p[2] - eps]),
@@ -297,8 +297,17 @@ export function projectVerticesToSurface(
     for (let it = 0; it < iterations; it++) {
       const d = evaluateSDF(sdf, [px, py, pz]);
       if (Math.abs(d) < 1e-9) break;
-      const g = grad([px, py, pz]);
-      const g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+      let eps = step;
+      let g = grad([px, py, pz], eps);
+      let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+      // Across a narrow crease the two sides of a central difference can
+      // nearly cancel. If Newton would jump past the displacement budget,
+      // retry with a narrower stencil to resolve the nearer surface.
+      if (4 * d * d * eps * eps > maxDisplacement * maxDisplacement * g2) {
+        eps *= 0.01;
+        g = grad([px, py, pz], eps);
+        g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+      }
       if (g2 < 1e-20) break;
       // g is the unscaled central difference (true gradient times 2*eps),
       // so the Newton step d * grad/|grad|^2 becomes d * g * 2*eps / |g|^2.

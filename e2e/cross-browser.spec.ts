@@ -56,8 +56,7 @@ test('boot, edit, undo, save interception, import, and export', async ({ page })
   // The editor must consume browser Save even while a text field has focus.
   await page.getByRole('textbox', { name: 'Project name' }).focus();
   await page.keyboard.press('Control+s');
-  await expect(page.getByText('Sign in to save to cloud', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: 'Dismiss save error' }).click();
+  await expect(page.getByText('Local copy saved in Projects', { exact: true })).toBeVisible();
 
   await page.getByRole('button', { name: 'New project' }).click();
   await discardIfAsked(page);

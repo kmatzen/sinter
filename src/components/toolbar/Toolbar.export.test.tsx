@@ -106,6 +106,37 @@ describe('Toolbar export cancellation', () => {
     await waitFor(() => expect(screen.getByTitle('Cancel export')).toBeInTheDocument());
   }
 
+  it.each(['STL', '3MF'] as const)('only offers a fresh %s after the document changes', async format => {
+    const job = deferred<ExportArtifact>();
+    const bridge = format === 'STL' ? exportSTL : export3MF;
+    const fresh = artifact(4096, 31);
+    bridge.mockReturnValueOnce(job.promise).mockResolvedValueOnce(fresh);
+    render(<Toolbar />);
+    fireEvent.click(screen.getByTitle('Export ' + format));
+    const wider = { ...BOX, params: { ...BOX.params, width: 50 } };
+    act(() => useModelerStore.setState({ tree: wider, evaluatedTree: wider }));
+    job.resolve(artifact(684, 12));
+    const retry = await screen.findByRole('button', { name: 'Export current model' });
+    expect(screen.queryByText('Verified samples')).toBeNull();
+    expect(screen.queryByText('Download')).toBeNull();
+    fireEvent.click(retry);
+    const download = await screen.findByRole('button', { name: 'Download' });
+    expect(bridge.mock.calls[1][0]).toBe(wider);
+    fireEvent.click(download);
+    expect(triggerDownload).toHaveBeenCalledExactlyOnceWith(fresh.blob, expect.stringContaining('.' + format.toLowerCase()));
+  });
+
+  it('withdraws an open preview when the document is replaced even if the tree is reused', async () => {
+    exportSTL.mockResolvedValueOnce(artifact(1024, 12));
+    render(<Toolbar />);
+    fireEvent.click(screen.getByTitle('Export STL'));
+    await screen.findByText('Download');
+    act(() => useProjectStore.setState(state => ({ generation: state.generation + 1 })));
+    expect(screen.queryByText('Download')).toBeNull();
+    expect(screen.getByText('Model changed during export')).toBeVisible();
+    expect(triggerDownload).not.toHaveBeenCalled();
+  });
+
   it('offers the download when an export completes untouched', async () => {
     const job = deferred<ExportArtifact>();
     exportSTL.mockReturnValue(job.promise);

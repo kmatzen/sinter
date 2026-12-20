@@ -210,7 +210,11 @@ void main() {
     if (u_interacting > 0.5 && i >= ${transientSteps}) break;
     p = ro + rd * t;
     minStep = max((u_orthographic > 0.5 ? 1.0 : t) * u_pixelRadius * 0.5, u_stepFloor);
-    float radius = abs(sdf(p));
+#ifdef SINTER_SHARP_CUT
+    cutContact = 1e30;
+#endif
+    float distanceToSolid = sdf(p);
+    float radius = abs(distanceToSolid);
     bool sorFail = (omega > 1.0) && (radius + prevRadius < stepLength);
     if (sorFail) {
       // The over-relaxed step overshot: retreat it and fall back to plain
@@ -242,7 +246,22 @@ void main() {
      * on the cut-away side from being accepted.
      */
     if (!sorFail && t > tClip) break;
-    if (!sorFail && radius < minStep) { hit = true; break; }
+    if (!sorFail && radius < minStep) {
+#ifdef SINTER_SHARP_CUT
+      // Matching cutter and stock faces can leave a zero without material
+      // on either side. Cross the contact band in half-pixel steps and keep
+      // looking for the bore wall or geometry behind it. Retain real hits
+      // inside the solid, even on thinner-than-a-pixel walls.
+      if (distanceToSolid == cutContact) {
+        omega = 1.0;
+        t += minStep;
+        if (t > tEnd) break;
+        continue;
+      }
+#endif
+      hit = true;
+      break;
+    }
     t += stepLength;
     if (t > tEnd) break;
   }

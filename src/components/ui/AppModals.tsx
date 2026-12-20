@@ -29,27 +29,27 @@ function ConfirmDialog() {
     <div className="fixed inset-0 z-[100] flex items-center justify-center"
          style={{ background: 'rgba(0,0,0,0.6)' }}
          onClick={hide}>
-      <div ref={surface} role="alertdialog" aria-modal="true" aria-describedby="confirm-message" className="w-[360px] rounded-lg p-6"
+      <div ref={surface} role="alertdialog" aria-modal="true" aria-label="Confirm action" aria-describedby="confirm-message" className="w-[360px] max-w-[95vw] max-h-[95dvh] overflow-y-auto rounded-lg p-6"
            style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-lg)' }}
            onClick={(e) => e.stopPropagation()}>
         <p id="confirm-message" className="text-sm mb-6 leading-relaxed" style={{ color: 'var(--text-primary)' }}>
           {message}
         </p>
-        <div className="flex gap-2 justify-end">
+        <div className="flex flex-wrap gap-2 justify-end">
           <button onClick={hide}
-                  className="text-xs px-4 py-2 rounded font-medium"
+                  className="text-xs px-4 py-2 rounded font-medium tap"
                   style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}>
             Cancel
           </button>
           {secondaryLabel && (
             <button onClick={() => { secondaryAction?.(); hide(); }}
-                    className="text-xs px-4 py-2 rounded font-medium"
+                    className="text-xs px-4 py-2 rounded font-medium tap"
                     style={{ background: 'var(--accent)', color: 'var(--bg-deep)' }}>
               {secondaryLabel}
             </button>
           )}
           <button onClick={() => { action?.(); hide(); }}
-                  className="text-xs px-4 py-2 rounded font-medium"
+                  className="text-xs px-4 py-2 rounded font-medium tap"
                   style={{ background: 'var(--accent-red)', color: 'white' }}>
             {confirmLabel}
           </button>

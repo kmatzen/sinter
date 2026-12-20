@@ -47,6 +47,24 @@ describe('node naming and search workflow', () => {
     expect(screen.getByRole('treeitem', { name: /Printer enclosure/ })).toBeInTheDocument();
   });
 
+  it('dismisses row actions without selecting or mutating the row', () => {
+    render(<NodeTreeContent />);
+    const trigger = screen.getByRole('button', { name: 'Actions for Assembly' });
+    const before = useModelerStore.getState();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole('dialog', { name: 'Assembly actions' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(dialog).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button', { name: 'Close node actions' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(useModelerStore.getState().selectedNodeId).toBe(before.selectedNodeId);
+    expect(useModelerStore.getState().tree).toBe(before.tree);
+  });
+
   it('locks selection/editing and keeps hide/isolate out of document history', () => {
     render(<NodeTreeContent />);
     fireEvent.click(screen.getByRole('treeitem', { name: /Assembly/ }));
@@ -103,5 +121,37 @@ describe('node naming and search workflow', () => {
     expect(useModelerStore.getState().tree?.children[0].enabled).toBe(false);
     expect(useModelerStore.getState().tree?.children[1].children[0].enabled).toBe(false);
     expect(useModelerStore.getState().history).toHaveLength(historyLength + 2);
+  });
+});
+
+describe('palette drop destinations', () => {
+  it('previews and fills the missing cutter even on a blank-space drop', () => {
+    const state = useModelerStore.getState;
+    state().resetDocument(null);
+    state().addPrimitive('box');
+    state().wrapSelected('subtract');
+    render(<NodeTreeContent />);
+    const transfer = {
+      types: ['application/sinter-node'],
+      getData: () => JSON.stringify({ kind: 'cylinder' }),
+    };
+    const outline = screen.getByRole('tree');
+    fireEvent.dragOver(outline, { dataTransfer: transfer });
+    expect(screen.getByText('Fill cutter in Subtract')).toBeVisible();
+    expect(screen.getByText('Needs cutter')).toBeVisible();
+    fireEvent.drop(outline, { dataTransfer: transfer });
+    expect(state().tree!.children.map(child => child.kind)).toEqual(['box', 'cylinder']);
+    expect(screen.queryByText('Fill cutter in Subtract')).not.toBeInTheDocument();
+    expect(screen.queryByText('Needs cutter')).not.toBeInTheDocument();
+  });
+
+  it('fills the remaining operand on a click even when the last shape is selected', () => {
+    const state = useModelerStore.getState;
+    state().resetDocument(null);
+    state().addNodeFromData(null, { kind: 'subtract' });
+    render(<NodeTreeContent />);
+    fireEvent.click(screen.getByRole('button', { name: 'Add Box' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Cylinder' }));
+    expect(state().tree!.children.map(child => child.kind)).toEqual(['box', 'cylinder']);
   });
 });

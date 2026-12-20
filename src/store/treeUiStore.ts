@@ -12,6 +12,9 @@ import { create } from 'zustand';
 export type CombineMode = 'union' | 'subtract' | 'intersect';
 
 interface TreeUiState {
+  /** Shared by desktop and touch inspectors, never persisted as geometry. */
+  textDraft: { id: string; original: string; value: string } | null;
+  setTextDraft: (draft: TreeUiState['textDraft']) => void;
   combineMode: CombineMode;
   setCombineMode: (mode: CombineMode) => void;
   /**
@@ -44,6 +47,8 @@ function toggled(values: Set<string>, id: string): Set<string> {
 }
 
 export const useTreeUiStore = create<TreeUiState>((set) => ({
+  textDraft: null,
+  setTextDraft: textDraft => set({ textDraft }),
   combineMode: 'union',
   setCombineMode: combineMode => set({ combineMode }),
   movingNodeId: null,
@@ -56,5 +61,5 @@ export const useTreeUiStore = create<TreeUiState>((set) => ({
   toggleHidden: (id) => set((state) => ({ hiddenNodeIds: toggled(state.hiddenNodeIds, id) })),
   isolate: (id) => set({ isolatedNodeId: id }),
   showAll: () => set({ hiddenNodeIds: new Set(), isolatedNodeId: null }),
-  resetViewState: () => set({ combineMode: 'union', movingNodeId: null, lockedNodeIds: new Set(), hiddenNodeIds: new Set(), isolatedNodeId: null }),
+  resetViewState: () => set({ textDraft: null, combineMode: 'union', movingNodeId: null, lockedNodeIds: new Set(), hiddenNodeIds: new Set(), isolatedNodeId: null }),
 }));

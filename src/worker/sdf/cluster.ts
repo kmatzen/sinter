@@ -74,9 +74,8 @@ export function solveCluster(q: Float64Array, o: number): Vec3 {
  * a negative "error" would compare as comfortably under budget, which is the
  * right answer for the wrong reason.
  */
-export function clusterError(q: Float64Array, o: number): number {
+export function clusterError(q: Float64Array, o: number, x = solveCluster(q, o)): number {
   if (q[o + 13] === 0) return 0;
-  const x = solveCluster(q, o);
   const a0 = q[o] * x[0] + q[o + 1] * x[1] + q[o + 2] * x[2];
   const a1 = q[o + 1] * x[0] + q[o + 3] * x[1] + q[o + 4] * x[2];
   const a2 = q[o + 2] * x[0] + q[o + 4] * x[1] + q[o + 5] * x[2];
@@ -92,7 +91,8 @@ export function clusterError(q: Float64Array, o: number): number {
  * `vertCell` is the grid cell each vertex came from, `vertQ` its hermite QEF,
  * and `mergeable` zero for vertices that must stay on their own — cells with
  * more than one surface patch. `maxError` is a distance; a node collapses when
- * its combined samples fit one point within it.
+ * its combined samples fit one point within it. `acceptPosition` lets the
+ * caller check the proposed position in world space before merging cells.
  *
  * A node collapses only if *every* node beneath it did. Once a subtree fails,
  * every ancestor fails, so each vertex ends up in the largest node that fitted.
@@ -104,6 +104,7 @@ export function clusterByOctree(
   mergeable: Uint8Array,
   res: number,
   maxError: number,
+  acceptPosition?: (key: number, size: number, point: Vec3) => boolean,
 ): ClusterResult {
   const maxErrorSq = maxError * maxError;
   const r2 = res * res;
@@ -195,7 +196,12 @@ export function clusterByOctree(
 
     // Promote every vertex under a parent that fitted.
     for (const [pk, par] of parents) {
-      if (!par.ok || clusterError(parentQ, par.qOff) > maxErrorSq) { par.ok = false; continue; }
+      if (!par.ok) continue;
+      const point = solveCluster(parentQ, par.qOff);
+      if (clusterError(parentQ, par.qOff, point) > maxErrorSq || (acceptPosition && !acceptPosition(pk, size, point))) {
+        par.ok = false;
+        continue;
+      }
       for (let childFirst = parentHead[par.first]; childFirst !== -1; childFirst = childNext[childFirst]) {
         for (let v = nodeHead[childFirst]; v !== -1; v = nextVert[v]) {
           bestKey[v] = pk;

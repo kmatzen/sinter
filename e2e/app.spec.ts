@@ -218,10 +218,10 @@ test.describe('Modeler: Node operations', () => {
 
     await page.keyboard.press('Meta+s');
 
-    // Signed out is intentional here: reaching the app save path produces its
-    // normal actionable error. The old JSON-download path produced no toast,
-    // and the early input guard handed the shortcut to the browser instead.
-    await expect(page.getByText('Sign in to save to cloud')).toBeVisible();
+    // Saving as a guest creates an editable local copy even with input focus.
+    await expect(page.getByText('Local copy saved in Projects')).toBeVisible();
+    await page.getByRole('button', { name: 'Projects', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Open Untitled local copy' })).toBeVisible();
   });
 
   test('wrap selected in modifier', async ({ page }) => {

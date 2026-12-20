@@ -1,5 +1,5 @@
 import { textProblem, TEXT_LIMIT } from '../../worker/sdf/vectorText';
-import { useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { effectiveNodeTransform, useModelerStore, type EffectiveNodeTransform } from '../../store/modelerStore';
 import { useTreeUiStore } from '../../store/treeUiStore';
 import { workerBridge } from '../../engine/workerBridge';
@@ -285,6 +285,14 @@ export function PropertyPanel() {
   const selectedId = useModelerStore((s) => s.selectedNodeId);
   const tree = useModelerStore((s) => s.tree);
   const node = tree && selectedId ? findNode(tree, selectedId) : null;
+  // The desktop inspector stays mounted when the mobile sheet closes. Keep a
+  // rejected edit until it is reverted or the inspected source changes.
+  useEffect(() => {
+    const ui = useTreeUiStore.getState();
+    if (ui.textDraft && (ui.textDraft.id !== node?.id || ui.textDraft.original !== node.data?.text)) {
+      ui.setTextDraft(null);
+    }
+  }, [node]);
 
   if (!node) {
     return (
@@ -750,7 +758,7 @@ function NodeEditor({ node, onUpdate, onUpdateStr }: { node: SDFNodeUI; onUpdate
         <>
           <SectionLabel>Content</SectionLabel>
           {node.data?.font === 'Helvetiker'
-            ? <TextEditor key={node.id + node.data.text} value={node.data.text} save={(text) => onUpdateStr({ text })} />
+            ? <TextEditor nodeId={node.id} value={node.data.text} save={(text) => onUpdateStr({ text })} />
             : <div className="px-2 text-xs">Imported lettering · {node.data?.text}</div>}
           <SectionLabel>Size</SectionLabel>
           <NumberInput label="Size" value={p.size as number} min={1} onChange={(v) => onUpdate({ size: v })} />
@@ -829,22 +837,36 @@ function NodeEditor({ node, onUpdate, onUpdateStr }: { node: SDFNodeUI; onUpdate
   }
 }
 
-function TextEditor({ value, save }: { value: string; save: (text: string) => void }) {
-  const [draft, setDraft] = useState(value);
+function TextEditor({ nodeId, value, save }: { nodeId: string; value: string; save: (text: string) => void }) {
+  const pending = useTreeUiStore(s => s.textDraft);
+  const setPending = useTreeUiStore(s => s.setTextDraft);
+  const draft = pending?.id === nodeId && pending.original === value ? pending.value : value;
   const error = textProblem(draft);
+  const help = useId();
   return (
     <div className="px-2 mb-2">
-      <input aria-label="Text content" aria-invalid={!!error} aria-describedby="text-help"
+      <input aria-label="Text content" aria-invalid={!!error} aria-describedby={help}
         className="w-full rounded px-2 py-1.5 text-sm" maxLength={TEXT_LIMIT}
         style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-default)' }}
-        value={draft} onChange={event => setDraft(event.target.value)}
-        onBlur={() => { if (!error && draft !== value) save(draft); }}
+        value={draft} onChange={event => {
+          const next = event.target.value;
+          setPending(next === value ? null : { id: nodeId, original: value, value: next });
+        }}
+        onBlur={() => {
+          if (!error && draft !== value) { save(draft); setPending(null); }
+        }}
         onKeyDown={event => {
           if (event.key === 'Enter' && !error) event.currentTarget.blur();
-          if (event.key === 'Escape') setDraft(value);
+          if (event.key === 'Escape' && draft !== value) {
+            event.preventDefault();
+            setPending(null);
+          }
         }} />
-      <div id="text-help" className="mt-1 text-[11px]" style={{ color: error ? 'var(--accent-red)' : 'var(--text-muted)' }}>
+      <div id={help} className="mt-1 text-[11px]" style={{ color: error ? 'var(--accent-red)' : 'var(--text-muted)' }}>
         {error ?? (draft !== value ? 'Enter to apply · Esc to reset' : 'Helvetiker · ' + value.length + '/' + TEXT_LIMIT)}
+        {error && <button type="button" className="block mt-1 underline tap-h" onClick={() => setPending(null)}>
+          Revert to “{value}”
+        </button>}
       </div>
     </div>
   );

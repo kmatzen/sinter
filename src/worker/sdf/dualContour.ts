@@ -358,6 +358,16 @@ export function dualContour(grid: Float32Array, res: number, bbox: BBox, sdf: SD
       Uint8Array.from(mergeableList),
       res,
       clusterError,
+      // Two nearby strokes can have tangent planes meeting far outside this
+      // octree node, with zero fitting error. Clamping that intersection into
+      // the node after merging pinches the strokes together. Keep the child
+      // vertices whenever the proposed point itself is outside the node.
+      (key, size, point) => {
+        const z = (key / r2) | 0, y = ((key % r2) / res) | 0, x = key % res;
+        return point[0] >= ox + x * dx && point[0] <= ox + (x + size) * dx &&
+          point[1] >= oy + y * dy && point[1] <= oy + (y + size) * dy &&
+          point[2] >= oz + z * dz && point[2] <= oz + (z + size) * dz;
+      },
     );
 
     const newPos = new Float64Array(cluster.count * 3);

@@ -255,3 +255,31 @@ canvas { touch-action: none; }
   }
   .mobile-properties-handle { display: none; }
 }
+
+/* Keep at least two whole touch rows available even with a short viewport,
+   expanded groups or bulk selection. The drawer itself can scroll if needed. */
+.tree-drawer [role="tree"] { min-height: calc(2 * var(--tap) + 8px); }
+
+/* Stacking the palette under the tree on a landscape phone leaves room only
+   for the tree's padding. Share the width and scroll the two lists separately. */
+@media (min-width: 560px) and (max-width: 1023px) and (max-height: 560px) {
+  .tree-drawer { width: 94vw; max-width: 640px; }
+  .tree-drawer-body {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .tree-heading { grid-column: 1 / -1; }
+  .tree-list, .tree-palette {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .tree-palette { border-left: 1px solid var(--border-subtle); }
+  .tree-palette .parts-palette {
+    flex: 1;
+    /* Reserve a full tile and the tab bar even with a wrapped combine hint. */
+    min-height: 120px;
+  }
+  .tree-palette .parts-palette > :first-child { flex: 1; }
+}

@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useModelerStore } from '../../store/modelerStore';
-import { useAuthStore } from '../../store/authStore';
+import { useTreeUiStore } from '../../store/treeUiStore';
+import { getCurrentProvider, useAuthStore } from '../../store/authStore';
 import { isCloudDirty, requestDocumentReplacement, useProjectStore } from '../../store/projectStore';
 import { workerBridge, isCancelled } from '../../engine/workerBridge';
 import { triggerDownload } from '../../utils/download';
@@ -15,7 +16,7 @@ import { useLocalBackupStore } from '../../store/localPersist';
 import { useModalStore } from '../../store/modalStore';
 import { isTreeExportable } from '../../types/operations';
 import { useDialogFocus } from '../ui/useDialogFocus';
-import type { ExportConformance, ExportDiagnostics } from '../../types/geometry';
+import type { ExportArtifact, ExportConformance, ExportDiagnostics } from '../../types/geometry';
 import { dimensionsOutsideBuildVolume, exportPreflightOptions, useManufacturingProfileStore } from '../../store/manufacturingProfile';
 import { commandById, OPEN_COMMAND_PALETTE_EVENT, runEditorCommand, TOOLBAR_COMMAND_EVENT } from '../../commands/editorCommands';
 import { formatLength } from '../../types/units';
@@ -25,6 +26,32 @@ import { useConfigurationStore } from '../../store/configurationStore';
 import { parametersForConfiguration, type NamedConfiguration } from '../../types/configuration';
 import { resolveTreeFormulas } from '../../types/formulas';
 import { modelerChangeAffectsCloudDocument, viewportChangeAffectsCloudDocument } from '../../store/cloudDirtyInvalidation';
+
+type ExportFormat = 'STL' | '3MF';
+
+// The tree and configuration records are immutable. Their identities give us
+// cheap revision checks even for projects containing large imported meshes.
+function exportSource() {
+  const { tree, projectName } = useModelerStore.getState();
+  const { generation } = useProjectStore.getState();
+  const { resolution } = useViewportStore.getState();
+  const { activeId, configurations } = useConfigurationStore.getState();
+  return { tree, projectName, generation, resolution, activeId, configurations };
+}
+
+function isCurrent(source: ReturnType<typeof exportSource>) {
+  const live = exportSource();
+  return source.tree === live.tree && source.projectName === live.projectName &&
+    source.generation === live.generation && source.resolution === live.resolution &&
+    source.activeId === live.activeId && source.configurations === live.configurations &&
+    !useTreeUiStore.getState().textDraft;
+}
+
+type Preview = ExportArtifact & {
+  format: ExportFormat;
+  name: string;
+  source: ReturnType<typeof exportSource>;
+};
 
 function hasImportedMesh(node: ReturnType<typeof useModelerStore.getState>['tree']): boolean {
   return !!node && (node.kind === 'mesh' || node.children.some(hasImportedMesh));
@@ -45,7 +72,10 @@ export function affectedPreflightBounds(diagnostics: ExportDiagnostics) {
 
 export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => void; onMobileProps?: () => void } = {}) {
   const projectName = useModelerStore((s) => s.projectName);
-  const activeConfigurationName = useConfigurationStore((state) => state.configurations.find((item) => item.id === state.activeId)?.name ?? null);
+  const { configurations, activeId } = useConfigurationStore();
+  const activeConfigurationName = configurations.find(item => item.id === activeId)?.name;
+  const generation = useProjectStore(s => s.generation);
+  const pendingText = useTreeUiStore(s => s.textDraft !== null);
   const exportBaseName = activeConfigurationName ? `${projectName}-${safeFilePart(activeConfigurationName)}` : projectName;
   const setProjectName = useModelerStore((s) => s.setProjectName);
   const tree = useModelerStore((s) => s.tree);
@@ -90,7 +120,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
   const [avatarFailed, setAvatarFailed] = useState(false);
   const [exporting, setExporting] = useState<string | null>(null);
   const [exportProgress, setExportProgress] = useState<{ stage: string; percent: number } | null>(null);
-  const [exportPreview, setExportPreview] = useState<{ blob: Blob; name: string; triangles: number; size: number; diagnostics: ExportDiagnostics; conformance: ExportConformance; approximateSource: boolean; achievedTolerance?: number; componentCount?: number } | null>(null);
+  const [exportPreview, setExportPreview] = useState<Preview | null>(null);
   const [dirty, setDirty] = useState(() => isCloudDirty());
   const overflowRef = useRef<HTMLDivElement>(null);
 
@@ -142,14 +172,23 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
     };
   }, []);
 
-  // Close overflow menu on outside click
+  const overflowMenu = useRef<HTMLDivElement>(null);
+  useDialogFocus(overflowMenu, () => setShowOverflow(false), showOverflow);
+
+  // Release the keyboard trap if resizing hides the mobile toolbar.
   useEffect(() => {
     if (!showOverflow) return;
     const handler = (e: MouseEvent) => {
       if (overflowRef.current && !overflowRef.current.contains(e.target as Node)) setShowOverflow(false);
     };
+    const desktop = window.matchMedia?.('(min-width: 64rem)');
+    const close = () => setShowOverflow(false);
+    desktop?.addEventListener('change', close);
     document.addEventListener('mousedown', handler);
-    return () => document.removeEventListener('mousedown', handler);
+    return () => {
+      desktop?.removeEventListener('change', close);
+      document.removeEventListener('mousedown', handler);
+    };
   }, [showOverflow]);
 
   const onProgress = (stage: string, percent: number) => setExportProgress({ stage, percent });
@@ -188,36 +227,29 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
     getEngineRef()?.setPreflightBounds(null);
   };
 
-  const handleExportSTL = async () => {
-    if (!tree || exporting) return;
-    const epoch = exportEpoch.current;
-    setExporting('STL');
-    setExportProgress({ stage: 'Starting', percent: 0 });
-    try {
-      const { blob, triangleCount: triangles, diagnostics, conformance, achievedTolerance, componentCount } = await workerBridge.exportSTL(tree, onProgress, exportResolution, exportPreflightOptions(manufacturingProfile));
-      if (exportEpoch.current !== epoch) return;
-      getEngineRef()?.setPreflightBounds(affectedPreflightBounds(diagnostics));
-      setExportPreview({ blob, name: `${exportBaseName}.stl`, triangles, size: blob.size, diagnostics, conformance, approximateSource: hasImportedMesh(tree), achievedTolerance, componentCount });
-    } catch (err: any) {
-      if (!isCancelled(err)) setError(`STL export failed: ${err?.message || String(err)}`);
-    } finally {
-      setExporting(null);
-      setExportProgress(null);
-    }
-  };
+  const exportDisabled = pendingText || evaluating || evaluatedTree !== tree || !isTreeExportable(tree) || !!exporting;
+  const outdated = !!exportPreview && !isCurrent(exportPreview.source);
+  useEffect(() => {
+    if (!exportPreview || outdated) return;
+    getEngineRef()?.setPreflightBounds(affectedPreflightBounds(exportPreview.diagnostics));
+    return () => getEngineRef()?.setPreflightBounds(null);
+  }, [exportPreview, outdated]);
 
-  const handleExport3MF = async () => {
-    if (!tree || exporting) return;
+  const handleExport = async (format: ExportFormat) => {
+    if (!tree || exportDisabled) return;
+    const source = exportSource();
+    if (source.tree !== tree || source.generation !== generation || useTreeUiStore.getState().textDraft) return;
     const epoch = exportEpoch.current;
-    setExporting('3MF');
+    setExportPreview(null);
+    setExporting(format);
     setExportProgress({ stage: 'Starting', percent: 0 });
     try {
-      const { blob, triangleCount: triangles, diagnostics, conformance, achievedTolerance, componentCount } = await workerBridge.export3MF(tree, onProgress, exportResolution, exportPreflightOptions(manufacturingProfile));
+      const method = format === 'STL' ? 'exportSTL' : 'export3MF';
+      const artifact = await workerBridge[method](tree, onProgress, exportResolution, exportPreflightOptions(manufacturingProfile));
       if (exportEpoch.current !== epoch) return;
-      getEngineRef()?.setPreflightBounds(affectedPreflightBounds(diagnostics));
-      setExportPreview({ blob, name: `${exportBaseName}.3mf`, triangles, size: blob.size, diagnostics, conformance, approximateSource: hasImportedMesh(tree), achievedTolerance, componentCount });
+      setExportPreview({ ...artifact, source, format, name: `${exportBaseName}.${format.toLowerCase()}` });
     } catch (err: any) {
-      if (!isCancelled(err)) setError(`3MF export failed: ${err?.message || String(err)}`);
+      if (!isCancelled(err)) setError(`${format} export failed: ${err?.message || String(err)}`);
     } finally {
       setExporting(null);
       setExportProgress(null);
@@ -225,7 +257,8 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
   };
 
   const handleBatchExport = async (format: 'STL' | '3MF', configurations: NamedConfiguration[]) => {
-    if (!tree || exporting || !configurations.length) return;
+    if (!tree || exporting || !configurations.length || pendingText) return;
+    const source = exportSource();
     const epoch = exportEpoch.current;
     const baseParameters = useConfigurationStore.getState().baseParameters;
     const failures: string[] = [];
@@ -241,6 +274,10 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
             ? await workerBridge.exportSTL(variantTree, undefined, exportResolution, exportPreflightOptions(manufacturingProfile))
             : await workerBridge.export3MF(variantTree, undefined, exportResolution, exportPreflightOptions(manufacturingProfile));
           if (exportEpoch.current !== epoch) return;
+          if (!isCurrent(source)) {
+            setError('Batch stopped because the document changed. Export the current configurations again.');
+            return;
+          }
           const safeName = safeFilePart(configuration.name);
           triggerDownload(artifact.blob, `${projectName}-${safeName}.${format.toLowerCase()}`);
         } catch (error) {
@@ -256,8 +293,10 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
     }
   };
 
-  const handleSaveCloud = async () => {
-    if (await save()) useModalStore.getState().showToast('Saved to cloud');
+  const saveLabel = saving ? 'Saving...' : !user && !projectProvider ? 'Save local copy' : 'Save to cloud';
+  const handleSave = async () => {
+    const local = !getCurrentProvider() && !projectProvider;
+    if (await save() && !local) useModalStore.getState().showToast('Saved to cloud');
   };
   const openConfigurations = () => { useConfigurationStore.getState().refreshBase(); setShowConfigurations(true); };
 
@@ -270,8 +309,8 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
       else if (id === 'import-mesh') setShowImportMesh(true);
       else if (id === 'settings') setShowSettings(true);
       else if (id === 'versions') setShowVersions(true);
-      else if (id === 'export-stl') void handleExportSTL();
-      else if (id === 'export-3mf') void handleExport3MF();
+      else if (id === 'export-stl') void handleExport('STL');
+      else if (id === 'export-3mf') void handleExport('3MF');
       else if (id === 'share') {
         if (shareUrl) void navigator.clipboard.writeText(shareUrl).then(() => {
           setCopied(true);
@@ -308,10 +347,12 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
           style={{ color: 'var(--text-primary)' }}
         />
         {activeConfigurationName && <button className="hidden md:block max-w-32 truncate rounded px-2 py-1 text-[11px]" style={{ background: 'var(--bg-elevated)', color: 'var(--accent-blue)' }} title={`Active configuration: ${activeConfigurationName}`} onClick={openConfigurations}>{activeConfigurationName}</button>}
-        {backupStatus !== 'idle' && (
+        {pendingText ? (
+          <span role="status" className="hidden md:inline text-[10px] whitespace-nowrap" style={{ color: 'var(--warning, #f59e0b)' }}>Text edit not applied</span>
+        ) : backupStatus !== 'idle' && (
           <span role="status" title={backupError ?? undefined} className="hidden md:inline text-[10px] whitespace-nowrap"
                 style={{ color: backupStatus === 'failed' ? 'var(--accent-red)' : 'var(--text-muted)' }}>
-            {backupStatus === 'saving' ? 'Backing up…' : backupStatus === 'failed' ? 'Backup failed' : 'Saved locally'}
+            {backupStatus === 'saving' ? 'Backing up…' : backupStatus === 'failed' ? 'Backup failed' : backupStatus === 'conflict' ? 'Local save paused' : 'Saved locally'}
           </span>
         )}
       </div>
@@ -328,7 +369,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
         <IconBtn icon={<FilePlus size={14} />} title="New project" onClick={() => requestDocumentReplacement(createProject)} />
         <IconBtn icon={<FolderOpen size={14} />} title="Projects" onClick={() => setShowProjects(true)} />
         <IconBtn icon={<Upload size={14} />} title="Import mesh" onClick={() => setShowImportMesh(true)} />
-        <IconBtn icon={<Save size={14} />} title={saving ? 'Saving...' : 'Save to cloud'} onClick={handleSaveCloud} disabled={saving || !dirty} />
+        <IconBtn icon={<Save size={14} />} title={saveLabel} onClick={handleSave} disabled={saving || !dirty || pendingText} />
         {projectId && <IconBtn icon={<History size={14} />} title="Project versions" onClick={() => setShowVersions(true)} />}
         <IconBtn icon={<SlidersHorizontal size={14} />} title="Configurations" onClick={openConfigurations} />
         {projectId && (
@@ -377,8 +418,8 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
           <option value={256}>Standard</option>
           <option value={384}>Fine</option>
         </select>
-        <IconBtn icon={<FileDown size={14} />} label={exporting === 'STL' && exportProgress ? `${Math.round(exportProgress.percent)}%` : 'STL'} title="Export STL" onClick={handleExportSTL} disabled={evaluating || evaluatedTree !== tree || !isTreeExportable(tree) || !!exporting} />
-        <IconBtn icon={<FileDown size={14} />} label={exporting === '3MF' && exportProgress ? `${Math.round(exportProgress.percent)}%` : '3MF'} title="Export 3MF" onClick={handleExport3MF} disabled={evaluating || evaluatedTree !== tree || !isTreeExportable(tree) || !!exporting} />
+        <IconBtn icon={<FileDown size={14} />} label={exporting === 'STL' && exportProgress ? `${Math.round(exportProgress.percent)}%` : 'STL'} title="Export STL" onClick={() => handleExport('STL')} disabled={exportDisabled} />
+        <IconBtn icon={<FileDown size={14} />} label={exporting === '3MF' && exportProgress ? `${Math.round(exportProgress.percent)}%` : '3MF'} title="Export 3MF" onClick={() => handleExport('3MF')} disabled={exportDisabled} />
         <div className="w-px h-4 mx-1" style={{ background: 'var(--border-default)' }} />
       </div>
 
@@ -400,13 +441,15 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
 
       {/* Mobile-only: overflow menu */}
       <div className="lg:hidden relative" ref={overflowRef}>
-        <IconBtn icon={<MoreHorizontal size={14} />} title="More actions" onClick={() => setShowOverflow(!showOverflow)} />
+        <IconBtn icon={<MoreHorizontal size={14} />} title="More actions" expanded={showOverflow} onClick={() => setShowOverflow(!showOverflow)} />
         {showOverflow && (
-          <div className="absolute top-10 right-0 rounded-lg py-1 z-50 w-48 shadow-lg"
-               style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-default)' }}>
+          <div className="absolute top-10 right-0 rounded-lg py-1 z-50 w-48 shadow-lg overflow-y-auto overscroll-contain"
+               ref={overflowMenu} role="dialog" aria-label="Project and export actions"
+               style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-default)',
+                 maxHeight: 'calc(100dvh - 3.25rem - env(safe-area-inset-bottom, 0px))' }}>
             <OverflowItem label="New Project" onClick={() => { requestDocumentReplacement(createProject); setShowOverflow(false); }} />
             <OverflowItem label="Open Projects" onClick={() => { setShowProjects(true); setShowOverflow(false); }} />
-            <OverflowItem label={saving ? 'Saving...' : 'Save'} onClick={() => { handleSaveCloud(); setShowOverflow(false); }} disabled={saving || !dirty} />
+            <OverflowItem label={saveLabel} onClick={() => { handleSave(); setShowOverflow(false); }} disabled={saving || !dirty || pendingText} />
             {projectId && <OverflowItem label="Project Versions" onClick={() => { setShowVersions(true); setShowOverflow(false); }} />}
             <OverflowItem label="Configurations & batch export" onClick={() => { openConfigurations(); setShowOverflow(false); }} />
             <OverflowDivider />
@@ -444,8 +487,8 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
                 <option value={384}>Fine</option>
               </select>
             </div>
-            <OverflowItem label={exporting === 'STL' && exportProgress ? `Exporting ${exportProgress.percent}%` : 'Export STL'} onClick={() => { handleExportSTL(); setShowOverflow(false); }} disabled={evaluating || evaluatedTree !== tree || !isTreeExportable(tree) || !!exporting} />
-            <OverflowItem label={exporting === '3MF' && exportProgress ? `Exporting ${exportProgress.percent}%` : 'Export 3MF'} onClick={() => { handleExport3MF(); setShowOverflow(false); }} disabled={evaluating || evaluatedTree !== tree || !isTreeExportable(tree) || !!exporting} />
+            <OverflowItem label={exporting === 'STL' && exportProgress ? `Exporting ${exportProgress.percent}%` : 'Export STL'} onClick={() => { handleExport('STL'); setShowOverflow(false); }} disabled={exportDisabled} />
+            <OverflowItem label={exporting === '3MF' && exportProgress ? `Exporting ${exportProgress.percent}%` : 'Export 3MF'} onClick={() => { handleExport('3MF'); setShowOverflow(false); }} disabled={exportDisabled} />
             {projectId && (
               <>
                 <OverflowDivider />
@@ -522,6 +565,12 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
       </div>
     </div>
 
+    {pendingText && (
+      <div role="status" className="md:hidden flex items-center justify-between px-3 text-xs" style={{ background: 'var(--bg-panel)', color: 'var(--warning, #f59e0b)' }}>
+        Text edit not applied
+        <button className="tap-h underline" onClick={() => useTreeUiStore.getState().setTextDraft(null)}>Revert edit</button>
+      </div>
+    )}
     {exportProgress && (
       <div data-testid="export-progress" role="progressbar" aria-label="Export progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(exportProgress.percent)} className="h-1 w-full shrink-0" style={{ background: 'var(--bg-elevated)' }}>
         <div
@@ -606,21 +655,28 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
         onClose={() => setShowVersions(false)}
       />
     )}
-    {showConfigurations && <ConfigurationsDialog exporting={!!exporting} onBatchExport={handleBatchExport} onClose={() => setShowConfigurations(false)} />}
-    {exportPreview && (
+    {showConfigurations && <ConfigurationsDialog exporting={!!exporting || pendingText} onBatchExport={handleBatchExport} onClose={() => setShowConfigurations(false)} />}
+    {exportPreview && (outdated ? (
+      <OutdatedExport name={exportPreview.name} disabled={exportDisabled}
+        onCancel={() => setExportPreview(null)} onRetry={() => handleExport(exportPreview.format)} />
+    ) : (
       <ExportPreview
-        triangles={exportPreview.triangles}
-        size={exportPreview.size}
+        triangles={exportPreview.triangleCount}
+        size={exportPreview.blob.size}
         name={exportPreview.name}
         diagnostics={exportPreview.diagnostics}
         conformance={exportPreview.conformance}
-        approximateSource={exportPreview.approximateSource}
+        approximateSource={hasImportedMesh(exportPreview.source.tree)}
         achievedTolerance={exportPreview.achievedTolerance}
         componentCount={exportPreview.componentCount}
-        onDownload={() => { triggerDownload(exportPreview.blob, exportPreview.name); getEngineRef()?.setPreflightBounds(null); setExportPreview(null); }}
-        onCancel={() => { getEngineRef()?.setPreflightBounds(null); setExportPreview(null); }}
+        onDownload={() => {
+          if (!isCurrent(exportPreview.source)) return;
+          triggerDownload(exportPreview.blob, exportPreview.name);
+          setExportPreview(null);
+        }}
+        onCancel={() => setExportPreview(null)}
       />
-    )}
+    ))}
     </>
   );
 }
@@ -715,13 +771,15 @@ function ConfigurationsDialog({ exporting, onBatchExport, onClose }: { exporting
   );
 }
 
-function IconBtn({ icon, label, title, onClick, disabled }: { icon: React.ReactNode; label?: string; title: string; onClick: () => void; disabled?: boolean }) {
+function IconBtn({ icon, label, title, onClick, disabled, expanded }: { icon: React.ReactNode; label?: string; title: string; onClick: () => void; disabled?: boolean; expanded?: boolean }) {
   return (
     <button
       onClick={onClick}
       disabled={disabled}
       title={title}
       aria-label={title}
+      aria-expanded={expanded}
+      aria-haspopup={expanded === undefined ? undefined : 'dialog'}
       className="px-2 py-1 rounded disabled:opacity-30 disabled:cursor-not-allowed font-medium flex items-center justify-center gap-1.5 tap"
       style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
       onMouseEnter={(e) => { if (!disabled) e.currentTarget.style.borderColor = 'var(--border-default)'; }}
@@ -764,6 +822,27 @@ function formatTriangles(n: number): string {
   return `${(n / 1_000_000).toFixed(1)}M`;
 }
 
+function OutdatedExport({ name, disabled, onRetry, onCancel }: {
+  name: string; disabled: boolean; onRetry: () => void; onCancel: () => void;
+}) {
+  const surface = useRef<HTMLDivElement>(null);
+  useDialogFocus(surface, onCancel);
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-black/50">
+      <div ref={surface} role="dialog" aria-modal="true" aria-labelledby="outdated-title"
+           className="max-w-sm max-h-full overflow-y-auto rounded-xl p-5 shadow-xl" style={{ background: 'var(--bg-panel)' }}>
+        <h3 id="outdated-title" className="text-sm font-semibold">Model changed during export</h3>
+        <p className="my-3 text-xs break-words">{name} belongs to an earlier version. Export again to include your latest changes.</p>
+        <div className="flex gap-2 justify-end">
+          <button className="tap-h px-3 py-2 text-xs" onClick={onCancel}>Cancel</button>
+          <button className="tap-h rounded px-3 py-2 text-xs disabled:opacity-40" style={{ background: 'var(--accent)', color: 'var(--bg-deep)' }}
+                  disabled={disabled} onClick={onRetry}>Export current model</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ExportPreview({ triangles, size, name, diagnostics, conformance, approximateSource, achievedTolerance, componentCount, onDownload, onCancel }: {
   triangles: number; size: number; name: string;
   diagnostics: ExportDiagnostics;
@@ -784,10 +863,11 @@ function ExportPreview({ triangles, size, name, diagnostics, conformance, approx
   });
   useDialogFocus(surface, onCancel);
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center" style={{ background: 'rgba(0,0,0,0.5)' }} onClick={onCancel}>
-      <div ref={surface} role="dialog" aria-modal="true" aria-labelledby="export-ready-title" className="rounded-xl p-5 w-72 shadow-xl" style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-default)' }} onClick={(e) => e.stopPropagation()}>
-        <h3 id="export-ready-title" className="text-sm font-semibold mb-3" style={{ color: 'var(--text-primary)' }}>Export Ready</h3>
-        <div className="space-y-2 mb-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-2" style={{ background: 'rgba(0,0,0,0.5)',
+      paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))', paddingTop: 'max(0.5rem, env(safe-area-inset-top))' }} onClick={onCancel}>
+      <div ref={surface} role="dialog" aria-modal="true" aria-labelledby="export-ready-title" className="rounded-xl p-5 w-72 max-w-full max-h-full flex flex-col shadow-xl" style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-default)' }} onClick={(e) => e.stopPropagation()}>
+        <h3 id="export-ready-title" className="text-sm font-semibold mb-3 shrink-0" style={{ color: 'var(--text-primary)' }}>Export Ready</h3>
+        <div className="space-y-2 mb-4 min-h-0 overflow-y-auto overscroll-contain">
           <div className="flex justify-between text-[12px]">
             <span style={{ color: 'var(--text-muted)' }}>File</span>
             <span className="font-mono" style={{ color: 'var(--text-primary)' }}>{name}</span>
@@ -916,8 +996,8 @@ function ExportPreview({ triangles, size, name, diagnostics, conformance, approx
             <span className="font-mono" style={{ color: 'var(--text-primary)' }}>{formatSize(size)}</span>
           </div>
         </div>
-        <div className="flex gap-2">
-          <button autoFocus onClick={onCancel} className="flex-1 px-3 py-1.5 rounded text-[12px] font-medium tap-h"
+        <div className="flex gap-2 shrink-0">
+          <button data-initial-focus onClick={onCancel} className="flex-1 px-3 py-1.5 rounded text-[12px] font-medium tap-h"
                   style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)', border: '1px solid var(--border-default)' }}>
             Cancel
           </button>

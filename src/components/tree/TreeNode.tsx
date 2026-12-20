@@ -1,4 +1,6 @@
-import { memo, useState, useRef, useEffect, useMemo } from 'react';
+import { memo, useState, useRef, useEffect, useLayoutEffect, useMemo, type ReactNode } from 'react';
+import { X } from 'lucide-react';
+import { useDialogFocus } from '../ui/useDialogFocus';
 import { useModelerStore } from '../../store/modelerStore';
 import { useViewportStore } from '../../store/viewportStore';
 import { useTreeUiStore } from '../../store/treeUiStore';
@@ -80,7 +82,8 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
   const [dragOver, setDragOver] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [draftLabel, setDraftLabel] = useState(node.label);
-  const actionsRef = useRef<HTMLDetailsElement>(null);
+  const [actionsAnchor, setActionsAnchor] = useState<HTMLButtonElement | null>(null);
+  const closeActions = () => setActionsAnchor(null);
 
   // Compute incomplete IDs once at the root, pass down to children
   const computedIncompleteIds = useMemo(
@@ -334,10 +337,20 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
         )}
 
         {/* One discoverable action menu instead of eight cramped icon targets. */}
-        <details ref={actionsRef} className={`relative shrink-0 ${isSelected ? 'opacity-100' : 'opacity-0 group-hover-actions'}`} onClick={(event) => event.stopPropagation()}>
-          <summary role="button" aria-label={`Actions for ${displayLabel}`} className="w-5 h-5 tap flex items-center justify-center rounded text-[13px] cursor-pointer" style={{ color: 'var(--text-muted)', listStyle: 'none' }}>⋯</summary>
-          <div aria-label={`${displayLabel} actions`} className="absolute right-0 top-6 z-40 w-48 rounded py-1 shadow-lg" style={{ background: 'var(--bg-elevated)', border: '1px solid var(--border-default)' }}>
-            <button disabled={isLocked} onClick={() => { setDraftLabel(node.label); setRenaming(true); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px] disabled:opacity-40">Rename</button>
+        <button
+          type="button"
+          aria-label={`Actions for ${displayLabel}`}
+          aria-haspopup="dialog"
+          aria-expanded={Boolean(actionsAnchor)}
+          className={`w-5 h-5 tap shrink-0 flex items-center justify-center rounded text-[13px] cursor-pointer ${isSelected ? 'opacity-100' : 'opacity-0 group-hover-actions'}`}
+          style={{ color: 'var(--text-muted)' }}
+          onClick={(event) => { event.stopPropagation(); setActionsAnchor(event.currentTarget); }}
+        >
+          ⋯
+        </button>
+        {actionsAnchor && (
+          <NodeActionsDialog label={displayLabel} anchor={actionsAnchor} onDismiss={closeActions}>
+            <button disabled={isLocked} onClick={() => { setDraftLabel(node.label); setRenaming(true); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px] disabled:opacity-40">Rename</button>
             <label className="block px-2 py-1 text-[10px]" style={{ color: 'var(--text-muted)' }}>
               Group
               <select
@@ -346,7 +359,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
                 onChange={(event) => {
                   const value = event.target.value;
                   setNodeGroup(node.id, value === '__new' ? `${displayLabel} group` : value || null);
-                  actionsRef.current?.removeAttribute('open');
+                  closeActions();
                 }}
                 className="mt-1 w-full tap-h rounded px-1 text-[11px]"
                 style={{ background: 'var(--bg-deep)', color: 'var(--text-primary)', border: '1px solid var(--border-subtle)' }}
@@ -356,15 +369,15 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
                 {!node.group && <option value="__new">Create “{displayLabel} group”</option>}
               </select>
             </label>
-            <button onClick={() => { toggleHidden(node.id); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isHidden ? 'Show in viewport' : 'Hide in viewport'}</button>
-            <button onClick={() => { isolate(isolatedNodeId === node.id ? null : node.id); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isolatedNodeId === node.id ? 'Exit isolate' : 'Isolate in viewport'}</button>
-            <button onClick={() => { if (!isLocked && isSelected) selectNode(null); toggleLocked(node.id); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isLocked ? 'Unlock' : 'Lock'}</button>
-            <button onClick={() => { if (isMoving) cancelMove(); else beginMove(node.id); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isMoving ? 'Cancel move' : 'Move into another node'}</button>
-            <button onClick={() => { selectNode(node.id); duplicateSelected(); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">Duplicate</button>
-            <button onClick={() => { toggleNode(node.id); actionsRef.current?.removeAttribute('open'); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{node.enabled ? 'Disable geometry' : 'Enable geometry'}</button>
-            <button onClick={() => removeNode(node.id)} className="w-full tap-h text-left px-2 py-1.5 text-[11px]" style={{ color: 'var(--accent-red)' }}>Delete</button>
-          </div>
-        </details>
+            <button onClick={() => { toggleHidden(node.id); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isHidden ? 'Show in viewport' : 'Hide in viewport'}</button>
+            <button onClick={() => { isolate(isolatedNodeId === node.id ? null : node.id); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isolatedNodeId === node.id ? 'Exit isolate' : 'Isolate in viewport'}</button>
+            <button onClick={() => { if (!isLocked && isSelected) selectNode(null); toggleLocked(node.id); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isLocked ? 'Unlock' : 'Lock'}</button>
+            <button onClick={() => { if (isMoving) cancelMove(); else beginMove(node.id); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{isMoving ? 'Cancel move' : 'Move into another node'}</button>
+            <button onClick={() => { selectNode(node.id); duplicateSelected(); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">Duplicate</button>
+            <button onClick={() => { toggleNode(node.id); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]">{node.enabled ? 'Disable geometry' : 'Enable geometry'}</button>
+            <button onClick={() => { removeNode(node.id); closeActions(); }} className="w-full tap-h text-left px-2 py-1.5 text-[11px]" style={{ color: 'var(--accent-red)' }}>Delete</button>
+          </NodeActionsDialog>
+        )}
       </div>
 
       {/* Children + placeholder slots */}
@@ -374,6 +387,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
             child.kind === '_empty' ? (
               <PlaceholderSlot
                 key={child.id}
+                slot={i}
                 slotLabel={node.kind === 'subtract' ? (i === 0 ? 'base' : 'cutter') : undefined}
                 parentId={node.id}
                 depth={depth + 1}
@@ -395,6 +409,7 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
           {Array.from({ length: missingSlots }).map((_, i) => (
             <PlaceholderSlot
               key={`empty-${i}`}
+              slot={node.children.length + i}
               slotLabel={node.kind === 'subtract' ? (node.children.length + i === 0 ? 'base' : 'cutter') : undefined}
               parentId={node.id}
               depth={depth + 1}
@@ -408,7 +423,67 @@ export const TreeNode = memo(function TreeNode({ node, depth, isLast = true, inc
   );
 });
 
-function PlaceholderSlot({ parentId, depth, isLast, urgent, slotLabel }: { slotLabel?: string; parentId: string; depth: number; isLast: boolean; urgent?: boolean }) {
+// A native modal escapes scroll clipping and any opacity on a disabled row.
+// Keep touch actions centered and desktop actions next to the invoking button.
+function NodeActionsDialog({ label, anchor, onDismiss, children }: {
+  label: string;
+  anchor: HTMLButtonElement;
+  onDismiss: () => void;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useDialogFocus(ref, onDismiss);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    if (dialog.showModal) dialog.showModal();
+    else dialog.open = true;
+    const position = () => {
+      if (!window.matchMedia?.('(pointer: fine)').matches) return;
+      const rect = anchor.getBoundingClientRect();
+      const below = rect.bottom + 4;
+      const above = rect.top - dialog.offsetHeight - 4;
+      const maxTop = window.innerHeight - dialog.offsetHeight - 8;
+      dialog.style.margin = '0';
+      dialog.style.left = Math.max(8, rect.right - dialog.offsetWidth) + 'px';
+      dialog.style.top = Math.max(8, below <= maxTop ? below : above) + 'px';
+    };
+    position();
+    window.addEventListener('resize', position);
+    return () => {
+      window.removeEventListener('resize', position);
+      dialog.close?.();
+    };
+  }, [anchor]);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-label={`${label} actions`}
+      className="fixed inset-0 m-auto w-60 rounded-lg shadow-lg overflow-y-auto overscroll-contain backdrop:bg-black/40"
+      style={{
+        maxHeight: 'calc(100dvh - 2rem - env(safe-area-inset-bottom, 0px))',
+        background: 'var(--bg-elevated)', color: 'var(--text-primary)', border: '1px solid var(--border-default)',
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget) onDismiss();
+      }}
+      onCancel={onDismiss}
+    >
+      <div className="px-1 pb-1 cursor-default">
+        <div className="flex items-center justify-between gap-2 pl-2 py-1 border-b border-white/10">
+          <span className="text-xs font-medium truncate">{label}</span>
+          <button type="button" aria-label="Close node actions" className="tap shrink-0 size-6 flex items-center justify-center rounded" onClick={onDismiss}>
+            <X size={14} />
+          </button>
+        </div>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+
+function PlaceholderSlot({ parentId, slot, depth, isLast, urgent, slotLabel }: { slot: number; slotLabel?: string; parentId: string; depth: number; isLast: boolean; urgent?: boolean }) {
   const moveNode = useModelerStore((s) => s.moveNode);
   const addNodeFromData = useModelerStore((s) => s.addNodeFromData);
   const movingNodeId = useTreeUiStore((s) => s.movingNodeId);
@@ -461,7 +536,7 @@ function PlaceholderSlot({ parentId, depth, isLast, urgent, slotLabel }: { slotL
           setDragOver(false);
           const paletteData = e.dataTransfer.getData('application/sinter-node');
           if (paletteData) {
-            try { addNodeFromData(parentId, JSON.parse(paletteData)); } catch {}
+            try { addNodeFromData(parentId, JSON.parse(paletteData), { slot }); } catch {}
             return;
           }
           const sourceId = e.dataTransfer.getData('text/plain');

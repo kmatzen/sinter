@@ -26,6 +26,7 @@ const remove = vi.fn();
 const getAccessToken = vi.fn();
 const getCurrentProvider = vi.fn();
 const putThumbnail = vi.fn();
+const createLocalCopy = vi.fn();
 
 vi.mock('../storage', () => ({
   StorageConflictError: class StorageConflictError extends Error {},
@@ -38,16 +39,18 @@ vi.mock('./authStore', () => ({
   getCurrentProvider: () => getCurrentProvider(),
 }));
 
+vi.mock('../storage/localCopies', () => ({ createLocalCopy }));
 vi.mock('../utils/thumbnail', () => ({ captureCanvasThumbnail: () => 'data:image/webp;base64,THUMB' }));
 vi.mock('../storage/thumbnailCache', () => ({
   getThumbnail: vi.fn(), putThumbnail, deleteThumbnail: vi.fn(),
   thumbnailCacheKey: (provider: string, account: string, id: string) => JSON.stringify([provider, account, id]),
 }));
 
-const { deleteCloudProject, isCloudDirty, requestDocumentReplacement, useProjectStore } = await import('./projectStore');
+const { deleteCloudProject, isCloudDirty, requestDocumentReplacement, saveLocalCopy, useProjectStore } = await import('./projectStore');
 const { useModelerStore } = await import('./modelerStore');
 const { useModalStore } = await import('./modalStore');
 const { useViewportStore } = await import('./viewportStore');
+const { useConsentStore } = await import('./consent');
 
 const box = (width = 10): SDFNodeUI => ({
   id: 'b', kind: 'box', label: 'Box', params: { width, height: 10, depth: 10 }, children: [], enabled: true,
@@ -325,15 +328,22 @@ describe('projectStore.save', () => {
       expect(create).toHaveBeenCalledTimes(1);
     });
 
-    it('refuses to save when nobody is signed in', async () => {
+    it('saves a guest snapshot without attaching cloud identity or clearing cloud dirtiness', async () => {
       getCurrentProvider.mockReturnValue(null);
-      const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+      useConsentStore.setState({ granted: true });
+      useModelerStore.setState({ projectName: 'My part' });
+      useViewportStore.setState({ namedViews: [projectView('top')] });
 
-      await useProjectStore.getState().save();
+      await expect(useProjectStore.getState().save()).resolves.toBe(true);
 
       expect(create).not.toHaveBeenCalled();
-      expect(useProjectStore.getState().saveError).toMatch(/sign in/i);
-      logged.mockRestore();
+      expect(getAccessToken).not.toHaveBeenCalled();
+      expect(JSON.parse(createLocalCopy.mock.calls[0][0])).toMatchObject({
+        version: 2, projectName: 'My part', tree: box(), views: [projectView('top')],
+      });
+      expect(useProjectStore.getState()).toMatchObject({ projectId: null, provider: null, saving: false, saveError: null });
+      expect(isCloudDirty()).toBe(true);
+      expect(useModalStore.getState().toastMessage).toBe('Local copy saved in Projects');
     });
 
     it('preserves local work and exposes recovery choices on a remote conflict', async () => {
@@ -746,6 +756,79 @@ describe('requestDocumentReplacement', () => {
     resetStores();
   });
 
+  it('holds the draft open until the explicit guest copy commits', async () => {
+    getCurrentProvider.mockReturnValue(null);
+    useConsentStore.setState({ granted: true });
+    let finish!: () => void;
+    createLocalCopy.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const replace = vi.fn();
+    requestDocumentReplacement(replace);
+
+    const modal = useModalStore.getState();
+    expect(modal.confirmSecondaryLabel).toBe('Keep a local copy');
+    const pending = modal.confirmSecondaryAction?.();
+    await vi.waitFor(() => expect(createLocalCopy).toHaveBeenCalledOnce());
+    expect(replace).not.toHaveBeenCalled();
+    expect(useProjectStore.getState().saving).toBe(true);
+    finish();
+    await pending;
+    expect(replace).toHaveBeenCalledOnce();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('keeps the draft on local quota failure and permits retry', async () => {
+    getCurrentProvider.mockReturnValue(null);
+    useConsentStore.setState({ granted: true });
+    createLocalCopy.mockRejectedValueOnce(new Error('Quota exceeded'));
+    const replace = vi.fn();
+    requestDocumentReplacement(replace);
+
+    await useModalStore.getState().confirmSecondaryAction?.();
+    expect(useProjectStore.getState().saveError).toMatch(/local copy.*Quota exceeded/);
+    expect(replace).not.toHaveBeenCalled();
+    expect(useModelerStore.getState().tree).toEqual(box());
+    await useProjectStore.getState().save();
+    expect(useProjectStore.getState().saveError).toBeNull();
+  });
+
+  it('keeps cloud conflict recovery available through local copy failure and retry', async () => {
+    useConsentStore.setState({ granted: true });
+    const conflict = { saveConflict: true, saveError: 'Changed in cloud' };
+    useProjectStore.setState(conflict);
+    createLocalCopy.mockRejectedValueOnce(new Error('Quota exceeded'));
+    expect(await saveLocalCopy()).toBe(false);
+    expect(useProjectStore.getState()).toMatchObject(conflict);
+    expect(useModalStore.getState().toastMessage).toContain('Quota exceeded');
+    expect(await saveLocalCopy()).toBe(true);
+    expect(useProjectStore.getState()).toMatchObject(conflict);
+  });
+
+  it('retains edits made while saving a local copy', async () => {
+    getCurrentProvider.mockReturnValue(null);
+    useConsentStore.setState({ granted: true });
+    createLocalCopy.mockImplementationOnce(async () => useModelerStore.setState({ tree: box(42) }));
+    const replace = vi.fn();
+    requestDocumentReplacement(replace);
+    await useModalStore.getState().confirmSecondaryAction?.();
+    expect(replace).not.toHaveBeenCalled();
+    expect(useModelerStore.getState().tree).toEqual(box(42));
+    expect(useModalStore.getState().toastMessage).toMatch(/newer changes/i);
+  });
+
+  it('does not save or replace when local storage consent is declined', async () => {
+    getCurrentProvider.mockReturnValue(null);
+    useConsentStore.setState({ granted: false });
+    const replace = vi.fn();
+    requestDocumentReplacement(replace);
+    const pending = useModalStore.getState().confirmSecondaryAction?.();
+    expect(useConsentStore.getState().pendingReason).toBe('local');
+    useConsentStore.getState().decline();
+    await pending;
+    expect(createLocalCopy).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    expect(useProjectStore.getState().saving).toBe(false);
+  });
+
   it('offers cancel, discard, and save when cloud has unsaved changes', () => {
     const replace = vi.fn();
     requestDocumentReplacement(replace);
@@ -791,7 +874,6 @@ describe('local-first autosave', () => {
     getAccessToken.mockResolvedValue('token');
     create.mockResolvedValue({ externalId: 'linked', revision: 'rev-1' });
     update.mockResolvedValue({ revision: 'rev-2' });
-    const { useConsentStore } = await import('./consent');
     useConsentStore.setState({ granted: true });
     await useProjectStore.getState().save();
   });

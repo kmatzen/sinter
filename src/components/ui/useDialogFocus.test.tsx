@@ -41,3 +41,28 @@ describe('useDialogFocus', () => {
     expect(opener).toHaveFocus();
   });
 });
+
+it('routes Escape only to the topmost dialog', () => {
+  function NestedDialogs() {
+    const [confirming, setConfirming] = useState(false);
+    const [open, setOpen] = useState(true);
+    const shell = useRef<HTMLDivElement>(null);
+    const confirm = useRef<HTMLDivElement>(null);
+    useDialogFocus(shell, () => setOpen(false), open);
+    useDialogFocus(confirm, () => setConfirming(false), confirming);
+    return open && <div ref={shell} role="dialog">
+      <button onClick={() => setConfirming(true)}>Replace</button>
+      {confirming && <div ref={confirm} role="alertdialog"><button>Discard</button></div>}
+    </div>;
+  }
+  render(<NestedDialogs />);
+  const replace = screen.getByText('Replace');
+  fireEvent.click(replace);
+  const discard = screen.getByText('Discard');
+  expect(discard).toHaveFocus();
+  fireEvent.keyDown(discard, { key: 'Escape' });
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+  expect(replace).toHaveFocus();
+  fireEvent.keyDown(replace, { key: 'Escape' });
+  expect(screen.queryByText('Replace')).not.toBeInTheDocument();
+});

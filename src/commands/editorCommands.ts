@@ -1,6 +1,7 @@
 import { getEngineRef } from '../engine/engineRef';
 import { useModelerStore } from '../store/modelerStore';
 import { useProjectStore } from '../store/projectStore';
+import { useTreeUiStore } from '../store/treeUiStore';
 import { useViewportStore } from '../store/viewportStore';
 import { isTreeExportable, NODE_KINDS, NODE_LABELS } from '../types/operations';
 
@@ -32,7 +33,10 @@ const pasteReason = () => {
   if (!state.clipboard) return 'Copy a node first';
   return state.tree && !state.selectedNodeId ? 'Select a destination node first' : null;
 };
+const draftReason = () => useTreeUiStore.getState().textDraft ? 'Apply or revert the text edit first' : null;
 const exportReason = () => {
+  const pending = draftReason();
+  if (pending) return pending;
   const state = useModelerStore.getState();
   if (!state.tree) return 'Add geometry first';
   if (!isTreeExportable(state.tree)) return 'Complete every enabled operation first';
@@ -50,7 +54,7 @@ export const editorCommands: EditorCommand[] = [
   { id: 'project.open', title: 'Open projects', category: 'Project', aliases: ['files'], run: () => toolbar('open') },
   { id: 'project.import-project', title: 'Import project file', category: 'Project', aliases: ['open json', 'upload project'], run: () => toolbar('import-project') },
   { id: 'project.import-mesh', title: 'Import STL mesh', category: 'Project', aliases: ['upload mesh'], run: () => toolbar('import-mesh') },
-  { id: 'project.save', title: 'Save project', category: 'Project', aliases: ['cloud'], shortcut: 'Mod+S', shortcutDescription: 'Save project', run: () => { void useProjectStore.getState().save(); } },
+  { id: 'project.save', title: 'Save project', category: 'Project', aliases: ['cloud', 'local copy'], unavailableReason: draftReason, shortcut: 'Mod+S', shortcutDescription: 'Save project', run: () => { void useProjectStore.getState().save(); } },
   { id: 'project.export-stl', title: 'Export STL', category: 'Project', unavailableReason: exportReason, run: () => toolbar('export-stl') },
   { id: 'project.export-3mf', title: 'Export 3MF', category: 'Project', unavailableReason: exportReason, run: () => toolbar('export-3mf') },
   { id: 'project.share', title: 'Create or copy share link', category: 'Project', aliases: ['publish link'], unavailableReason: () => useProjectStore.getState().projectId ? null : 'Save the project to cloud first', run: () => toolbar('share') },
