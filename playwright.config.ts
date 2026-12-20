@@ -94,6 +94,8 @@ export default defineConfig({
             // real GPU is available, which is exactly the case on a developer
             // machine.
             '--enable-unsafe-swiftshader',
+            // Headless Linux runners can default to RGB subpixel antialiasing.
+            '--disable-lcd-text',
             '--disable-gpu',
           ],
         },
