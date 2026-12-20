@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { computeBounds } from './bounds';
 import { evaluateSDF } from './evaluate';
-import { partitionExportComponents, planComponentSampling } from './exportComponents';
-import type { SDFNode } from './types';
+import { partitionExportComponents, planComponentSampling, sourceFeatureSize } from './exportComponents';
+import type { SDFNode, Vec3 } from './types';
+import { forwardBendPoint } from './bend';
 import { evaluateCPUWithProgress } from './gridEval';
 import { dualContour } from './dualContour';
 import { buildHullPlanes } from './hull';
@@ -74,6 +75,66 @@ describe('export component partitioning', () => {
     const bend: SDFNode = { kind: 'bend', child: { kind: 'box', size: [2, 20, 2] }, axis: 'y', direction: 'x', angle: 170, origin: 0, extent: 20 };
     const plan = planComponentSampling(bend, computeBounds(bend), 2, 384);
     expect(plan.resolution).toBeGreaterThan(2);
+  });
+
+  it('meshes the compressed middle island and both tails of a sharp union under a bend', () => {
+    // The centre box occupies just ±0.144 mm in Y. A single grid spanning
+    // both tails used to miss it between consecutive layers at ±0.442 mm.
+    const centers = [0, -80, 80];
+    const boxes = centers.map((ty): SDFNode => ({
+      kind: 'transform', child: { kind: 'box', size: [1, 2, 1] },
+      tx: 22.3, ty, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
+    }));
+    const bend: SDFNode = {
+      kind: 'bend', axis: 'y', direction: 'x', angle: 90, extent: 40, origin: 0,
+      child: boxes.reduce((a, b): SDFNode => ({ kind: 'union', a, b, k: 0 })),
+    };
+    const parts = partitionExportComponents(bend);
+    expect(parts).toHaveLength(3);
+    for (const [index, part] of parts.entries()) {
+      const center = forwardBendPoint([22.3, centers[index], 0], 1, 0, 90, 0, 40);
+      expect(evaluateSDF(bend, center)).toBeLessThan(0);
+      expect(evaluateSDF(part, center)).toBeLessThan(0);
+      const { min, max } = computeBounds(part);
+      const box = { min: min.map((v) => v - 1) as Vec3, max: max.map((v) => v + 1) as Vec3 };
+      const { resolution } = planComponentSampling(part, box, 32, 384);
+      const { grid, active } = evaluateCPUWithProgress(part, box, resolution, () => {});
+      const mesh = dualContour(grid, resolution, box, part, undefined, active);
+      expect(mesh.indices.length).toBeGreaterThan(0);
+    }
+  });
+
+  it.each([-1, 1])('accounts for axial compression, but only in the bend plane and arc (sign %i)', (sign) => {
+    const bend: SDFNode = {
+      kind: 'bend', axis: 'x', direction: 'z', angle: sign * 90, extent: 10, origin: 0,
+      child: {
+        kind: 'transform', child: { kind: 'box', size: [2, 200, 2] },
+        tx: 0, ty: 0, tz: sign * 4.5, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
+      },
+    };
+    const compressed = 2 * (1 - 5.5 * Math.PI / 20);
+    expect(sourceFeatureSize(bend)).toEqual([expect.closeTo(compressed, 10), 200, expect.closeTo(compressed, 10)]);
+    const box = { min: [-10, -100, -10] as Vec3, max: [10, 100, 10] as Vec3 };
+    expect(planComponentSampling(bend, box, 2, 384).resolution).toBe(Math.ceil(40 / compressed));
+    expect(sourceFeatureSize({ ...bend, origin: 30 })).toEqual([2, 200, 2]);
+  });
+
+  it('leaves touching bends and field-dependent operations intact', () => {
+    const bend = (child: SDFNode): SDFNode => ({
+      kind: 'bend', axis: 'y', direction: 'x', angle: 60, extent: 40, origin: 0, child,
+    });
+    const union: SDFNode = { kind: 'union', a: movedSphere(-10), b: movedSphere(10), k: 0 };
+    const offset = (child: SDFNode): SDFNode => ({ kind: 'offset', distance: 1, child });
+    for (const node of [
+      bend({ ...union, a: movedSphere(9) }),
+      bend({ ...union, k: 1 }),
+      bend({ ...union, kind: 'intersect' }),
+      bend({ ...union, b: { kind: 'halfSpace', axis: 'x', position: 0, flip: false } }),
+      offset(bend(union)),
+      bend(offset(union)),
+    ]) {
+      expect(partitionExportComponents(node)).toEqual([node]);
+    }
   });
 
   it('preserves child feature size when planning a hull export', () => {

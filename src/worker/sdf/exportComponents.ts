@@ -1,4 +1,4 @@
-import { computeBounds } from './bounds';
+import { bendInfo, computeBounds } from './bounds';
 import { SDF_PARAM_EPSILON, type BBox, type SDFNode } from './types';
 import { profileFeatureSize } from './profile';
 
@@ -63,10 +63,18 @@ export function sourceFeatureSize(node: SDFNode): Feature3 {
       return min3(sourceFeatureSize(node.child), [pitch, pitch, pitch]);
     }
     case 'bend': {
-      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return sourceFeatureSize(node.child);
-      const segments = Math.max(1, Math.abs(node.angle) / 90);
-      const arcFeature = node.extent / segments;
-      return min3(sourceFeatureSize(node.child), [arcFeature, arcFeature, arcFeature]);
+      const child = sourceFeatureSize(node.child);
+      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return child;
+      // An axial feature contracts in proportion to the local radius. The
+      // tangent can turn into either grid axis, while the third axis is fixed.
+      const { axis, direction, frame, innerRadius, rigid } = bendInfo(node);
+      let axial = child[axis];
+      if (!rigid) {
+        const arcFeature = node.extent / Math.max(1, Math.abs(node.angle) / 90);
+        axial = Math.min(axial * (innerRadius / frame.radius), arcFeature);
+      }
+      child[axis] = child[direction] = Math.min(axial, child[direction]);
+      return child;
     }
     case 'transform': {
       const child = sourceFeatureSize(node.child);
@@ -101,6 +109,18 @@ function flattenSharpUnions(node: SDFNode, out: SDFNode[]): void {
   if (node.kind === 'union' && node.k === 0) {
     flattenSharpUnions(node.a, out);
     flattenSharpUnions(node.b, out);
+  } else if (node.kind === 'bend' && node.child.kind === 'union' && node.child.k === 0) {
+    // Bending maps a union of solids to the union of their images. Split
+    // only at the export root or under sharp unions, where the zero set is
+    // sufficient. A parent modifier might also consume nonzero field values.
+    const parts: SDFNode[] = [];
+    flattenSharpUnions(node.child, parts);
+    const bounded = parts.every((part) => {
+      const { min, max } = computeBounds(part);
+      return min.every((v, i) => Number.isFinite(v) && Number.isFinite(max[i]) && v <= max[i]);
+    });
+    if (!bounded) out.push(node);
+    else for (const child of parts) out.push({ ...node, child });
   } else {
     out.push(node);
   }
@@ -134,6 +154,7 @@ export function partitionExportComponents(root: SDFNode): SDFNode[] {
     group.push(atoms[i]);
     groups.set(rootIndex, group);
   }
+  if (groups.size === 1) return [root];
   return [...groups.values()].map((group) => group.slice(1).reduce<SDFNode>(
     (combined, node) => ({ kind: 'union', a: combined, b: node, k: 0 }), group[0],
   ));

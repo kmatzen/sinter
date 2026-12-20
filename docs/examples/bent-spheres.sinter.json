@@ -1,0 +1,31 @@
+{
+  "version": 2,
+  "projectName": "Bent spheres",
+  "units": { "displayUnit": "mm", "decimalPrecision": 2, "fractionalDenominator": 16 },
+  "tree": {
+    "id": "bend",
+    "kind": "bend",
+    "label": "Bend",
+    "enabled": true,
+    "params": { "axis": 1, "direction": 0, "angle": 150, "origin": 30, "extent": 20 },
+    "children": [
+      {
+        "id": "pair",
+        "kind": "linearPattern",
+        "label": "Linear Pattern",
+        "enabled": true,
+        "params": { "axisX": 0, "axisY": 1, "axisZ": 0, "count": 2, "spacing": 60 },
+        "children": [
+          {
+            "id": "sphere",
+            "kind": "sphere",
+            "label": "Sphere",
+            "enabled": true,
+            "params": { "radius": 3 },
+            "children": []
+          }
+        ]
+      }
+    ]
+  }
+}
