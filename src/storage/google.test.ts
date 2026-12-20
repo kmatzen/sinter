@@ -79,6 +79,15 @@ describe('Google Drive storage', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('preserves a newer Drive project during a move to this browser', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json({ appProperties: { sinterProject: 'document-v1' } }))
+      .mockResolvedValueOnce(json({}, 412));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(googleStorage.delete('token', 'file', 'r1')).rejects.toThrow(/changed elsewhere/);
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({ method: 'DELETE', headers: { 'If-Match': 'r1' } });
+  });
+
   it('uses the loaded revision for conditional updates and reports conflicts', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(json({ id: 'project', appProperties: { sinterProject: 'document-v1' } }))

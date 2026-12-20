@@ -25,6 +25,19 @@ describe('GitHub gist storage', () => {
     });
   });
 
+  it.each([
+    { tag: 'changed', extra: {} },
+    { tag: '', extra: {} },
+    { tag: 'r1', extra: { 'notes.txt': { content: 'Keep this' } } },
+  ])('retains a changed, unverifiable or multi-file gist during a move ($tag)', async ({ tag, extra }) => {
+    const response = json({ updated_at: 'r1', files: { ...extra, 'sinter-project.json': { content: JSON.stringify(project) } } });
+    if (tag) response.headers.set('etag', tag);
+    const fetchMock = vi.fn().mockResolvedValueOnce(response);
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(githubStorage.delete('token', 'gist', 'r1')).rejects.toThrow(/changed elsewhere/);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
   it('updates only the Sinter file in a multi-file gist', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(json({ files: {

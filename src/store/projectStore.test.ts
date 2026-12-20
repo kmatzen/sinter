@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { afterEach, describe, it, expect, beforeEach, vi } from 'vitest';
+import type { LocalBackupBackend, LocalBackupRecord } from './localPersist';
 import type { SDFNodeUI } from '../types/operations';
 
 /**
@@ -25,6 +26,7 @@ const setPublic = vi.fn();
 const remove = vi.fn();
 const getAccessToken = vi.fn();
 const getCurrentProvider = vi.fn();
+const getCurrentAccountId = vi.fn<() => string | null>(() => null);
 const putThumbnail = vi.fn();
 const createLocalCopy = vi.fn();
 
@@ -37,6 +39,7 @@ vi.mock('../storage', () => ({
 vi.mock('./authStore', () => ({
   useAuthStore: { getState: () => ({ getAccessToken }) },
   getCurrentProvider: () => getCurrentProvider(),
+  getCurrentAccountId: () => getCurrentAccountId(),
 }));
 
 vi.mock('../storage/localCopies', () => ({ createLocalCopy }));
@@ -46,7 +49,9 @@ vi.mock('../storage/thumbnailCache', () => ({
   thumbnailCacheKey: (provider: string, account: string, id: string) => JSON.stringify([provider, account, id]),
 }));
 
-const { deleteCloudProject, isCloudDirty, requestDocumentReplacement, saveLocalCopy, useProjectStore } = await import('./projectStore');
+const { deleteCloudProject, isCloudDirty, requestDocumentReplacement, saveLocalCopy, useProjectStore,
+  startAutoSave, stopAutoSave, persistDocument, syncDocument } = await import('./projectStore');
+const { setLocalBackupBackendForTests, writeLocalBackupJSON, openLocalBackup } = await import('./localPersist');
 const { useModelerStore } = await import('./modelerStore');
 const { useModalStore } = await import('./modalStore');
 const { useViewportStore } = await import('./viewportStore');
@@ -59,7 +64,7 @@ const box = (width = 10): SDFNodeUI => ({
 function resetStores() {
   useModelerStore.setState({ tree: box(), projectName: 'Untitled', namedParameters: [], parameterHistory: [[]] });
   useProjectStore.setState({
-    provider: null, projectId: null, remoteName: '', lastSavedHash: '',
+    cloudAccountId: null, verificationPending: false, provider: null, projectId: null, remoteName: '', lastSavedHash: '',
     revision: '', generation: 0, saving: false, saveError: null, saveConflict: false, shareUrl: null,
     checkpoints: [], lastSavedTree: null, lastSavedThumbnail: null, lastSavedParameters: [], lastSavedViews: [], lastSavedMeasurements: [],
   });
@@ -405,6 +410,25 @@ describe('projectStore.loadProject', () => {
     expect(useViewportStore.getState()).toMatchObject({
       measurementUnit: 'cm', measurementPrecision: 3, measurementFractionalDenominator: 8,
     });
+  });
+
+  it('never replaces a draft edited during a slow cloud open', async () => {
+    read.mockResolvedValue({ version: 2, tree: box(42), thumbnail: null, revision: 'r4' });
+    const loading = useProjectStore.getState().loadProject('google', 'id-1', 'Remote');
+    useModelerStore.setState({ tree: box(77) });
+    await expect(loading).rejects.toThrow(/edits were kept/);
+    expect(useModelerStore.getState().tree?.params.width).toBe(77);
+    expect(useProjectStore.getState().projectId).toBeNull();
+  });
+
+  it('cancels a pending open when the projects dialog is closed', async () => {
+    read.mockResolvedValue({ version: 2, tree: box(42), thumbnail: null, revision: 'r4' });
+    let active = true;
+    const loading = useProjectStore.getState().loadProject('google', 'id-1', 'Remote', undefined, () => active);
+    active = false;
+    await loading;
+    expect(useModelerStore.getState().tree?.params.width).toBe(10);
+    expect(useProjectStore.getState().projectId).toBeNull();
   });
 
   it('ignores a slower project load after a newer load starts', async () => {
@@ -915,5 +939,181 @@ describe('local-first autosave', () => {
       expect(await syncDocument()).toBe(false);
       expect(update).not.toHaveBeenCalled();
     } finally { setLocalBackupBackendForTests(null); }
+  });
+});
+
+describe('browser recovery of linked projects', () => {
+  let stored: LocalBackupRecord | null;
+  const backend: LocalBackupBackend = {
+    read: async () => ({ current: stored, previous: null }),
+    write: async record => { stored = record; },
+    clear: async () => { stored = null; },
+  };
+  const remote = { version: 2, tree: box(), revision: 'rev-1', thumbnail: null };
+
+  async function reload() {
+    stopAutoSave();
+    useProjectStore.setState(useProjectStore.getInitialState());
+    useModelerStore.getState().resetDocument(null, 'Untitled');
+    setLocalBackupBackendForTests(backend);
+    await startAutoSave();
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetStores();
+    stored = null;
+    setLocalBackupBackendForTests(backend);
+    getCurrentProvider.mockReturnValue('google');
+    getCurrentAccountId.mockReturnValue('alice');
+    getAccessToken.mockResolvedValue('token');
+    create.mockResolvedValue({ externalId: 'linked', revision: 'rev-1' });
+    update.mockResolvedValue({ revision: 'rev-2' });
+    isPublic.mockResolvedValue(false);
+    read.mockResolvedValue(remote);
+    useConsentStore.setState({ granted: true });
+  });
+
+  afterEach(() => {
+    stopAutoSave();
+    setLocalBackupBackendForTests(null);
+    getCurrentAccountId.mockReturnValue(null);
+    vi.restoreAllMocks();
+  });
+
+  it.each(['google', 'github'])('records an unchanged first save, verifies %s and resumes edits on the same project', async provider => {
+    getCurrentProvider.mockReturnValue(provider);
+    expect(await useProjectStore.getState().save('cloud')).toBe(true);
+    expect(stored?.cloud).toEqual({
+      provider, accountId: 'alice', projectId: 'linked', remoteName: 'Untitled', revision: 'rev-1', dirty: false,
+    });
+    expect(stored?.json).not.toMatch(/alice|linked|rev-1|token/);
+    expect(create).toHaveBeenCalledOnce();
+    await reload();
+    expect(await syncDocument()).toBe(false);
+    expect(read).toHaveBeenCalledWith('token', 'linked');
+    expect(useProjectStore.getState()).toMatchObject({
+      provider, projectId: 'linked', revision: 'rev-1', fileLink: null, verificationPending: false,
+    });
+    expect(isCloudDirty()).toBe(false);
+    expect(update).not.toHaveBeenCalled();
+
+    useModelerStore.setState({ tree: box(24) });
+    await persistDocument();
+    expect(stored?.cloud?.dirty).toBe(true);
+    await reload();
+    expect(await syncDocument()).toBe(true);
+    expect(update).toHaveBeenCalledWith('token', 'linked', expect.objectContaining({
+      tree: expect.objectContaining({ params: expect.objectContaining({ width: 24 }) }),
+      checkpoints: [expect.objectContaining({ tree: expect.objectContaining({ params: expect.objectContaining({ width: 10 }) }) })],
+    }), 'rev-1');
+    expect(stored?.cloud).toMatchObject({ revision: 'rev-2', dirty: false });
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('protects the restored edit when the remote revision changed, including after dismissal and retry', async () => {
+    await useProjectStore.getState().loadProject('google', 'linked', 'Bracket');
+    expect(stored?.cloud?.projectId).toBe('linked');
+    useModelerStore.setState({ tree: box(26) });
+    await persistDocument();
+    read.mockResolvedValue({ ...remote, tree: box(36), revision: 'someone-else' });
+    await reload();
+    expect(await syncDocument()).toBe(false);
+    expect(useProjectStore.getState().saveConflict).toBe(true);
+    useProjectStore.getState().clearSaveError();
+    expect(await useProjectStore.getState().save()).toBe(false);
+    expect(await syncDocument()).toBe(false);
+    expect(useProjectStore.getState().saveConflict).toBe(true);
+    expect(useModelerStore.getState().tree?.params.width).toBe(26);
+    expect(update).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('cannot turn a missing verification revision into an unconditional upload', async () => {
+    await useProjectStore.getState().save();
+    read.mockResolvedValue({ ...remote, revision: '' });
+    await reload();
+    useModelerStore.setState({ tree: box(28) });
+    expect(await syncDocument()).toBe(false);
+    expect(useProjectStore.getState().verificationPending).toBe(true);
+    expect(await useProjectStore.getState().overwriteRemote()).toBe(false);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('queues offline edits and retries verification before any upload', async () => {
+    await useProjectStore.getState().save();
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    await reload();
+    useModelerStore.setState({ tree: box(16) });
+    await persistDocument();
+    expect(await useProjectStore.getState().save()).toBe(false);
+    expect(useProjectStore.getState().verificationPending).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    online.mockReturnValue(true);
+    read.mockRejectedValueOnce(new Error('still offline'));
+    expect(await syncDocument()).toBe(false);
+    expect(useProjectStore.getState().saveError).toMatch(/retry/i);
+    expect(update).not.toHaveBeenCalled();
+    expect(await syncDocument()).toBe(true);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(useModelerStore.getState().tree?.params.width).toBe(16);
+  });
+
+  it.each([['google', 'bob'], ['github', 'alice'], [null, null]])('does not reconnect or sync under %s / %s', async (provider, account) => {
+    await useProjectStore.getState().save();
+    getCurrentProvider.mockReturnValue(provider);
+    getCurrentAccountId.mockReturnValue(account);
+    useModelerStore.setState({ tree: box(33) });
+    expect(await useProjectStore.getState().save('cloud')).toBe(false);
+    await reload();
+    expect(useProjectStore.getState()).toMatchObject({ projectId: null, provider: null, cloudAccountId: null });
+    expect(await syncDocument()).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('never accepts portable link metadata and preserves checkpoint history on local/file opens', async () => {
+    const checkpoints = [{ id: 'c', name: 'First', createdAt: '2026-09-01T00:00:00.000Z', tree: box(8) }];
+    await useProjectStore.getState().save();
+    await writeLocalBackupJSON(JSON.stringify({ ...remote, cloud: stored!.cloud, checkpoints }));
+    expect(stored?.cloud).toBeUndefined();
+    await reload();
+    expect(useProjectStore.getState()).toMatchObject({ projectId: null, provider: null, checkpoints: [{ id: 'c' }] });
+    useProjectStore.getState().loadLocalDocument('Local', box(), [], [], [], undefined, [], [], null, checkpoints);
+    await persistDocument();
+    await saveLocalCopy();
+    expect(JSON.parse(stored!.json).checkpoints).toEqual(checkpoints);
+    expect(JSON.parse(createLocalCopy.mock.calls[0][0]).checkpoints).toEqual(checkpoints);
+    expect(await syncDocument()).toBe(false);
+    expect(read).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('detaches the private link when the browser draft is explicitly opened', async () => {
+    await useProjectStore.getState().save();
+    await openLocalBackup(json => useProjectStore.getState().loadLocalDocument('Local', JSON.parse(json).tree));
+    expect(stored?.cloud).toBeUndefined();
+    await reload();
+    expect(useProjectStore.getState().projectId).toBeNull();
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('ignores a late revision check after a newer document was opened', async () => {
+    await useProjectStore.getState().save();
+    let finish!: (body: unknown) => void;
+    read.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    await reload();
+    const pending = syncDocument();
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    useProjectStore.getState().loadLocalDocument('Local', box(55));
+    finish({ ...remote, revision: 'newer' });
+    expect(await pending).toBe(false);
+    expect(useProjectStore.getState()).toMatchObject({
+      projectId: null, provider: null, cloudAccountId: null, verificationPending: false, saveConflict: false,
+    });
+    expect(useModelerStore.getState().tree?.params.width).toBe(55);
+    expect(update).not.toHaveBeenCalled();
   });
 });

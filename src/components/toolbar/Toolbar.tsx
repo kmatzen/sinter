@@ -1,8 +1,8 @@
 import { useState, useEffect, useRef } from 'react';
 import { useModelerStore } from '../../store/modelerStore';
 import { useTreeUiStore } from '../../store/treeUiStore';
-import { getCurrentProvider, useAuthStore } from '../../store/authStore';
-import { isCloudDirty, requestDocumentReplacement, useProjectStore } from '../../store/projectStore';
+import { useAuthStore } from '../../store/authStore';
+import { isCloudDirty, requestDocumentReplacement, useProjectStore, downloadDocument, saveFile } from '../../store/projectStore';
 import { workerBridge, isCancelled } from '../../engine/workerBridge';
 import { triggerDownload } from '../../utils/download';
 import { useChatStore } from '../../store/chatStore';
@@ -88,6 +88,9 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
   const toggleChat = useChatStore((s) => s.toggleOpen);
   const isChatOpen = useChatStore((s) => s.isOpen);
   const user = useAuthStore((s) => s.user);
+  const fileLink = useProjectStore(s => s.fileLink);
+  const hasRevision = useProjectStore(s => !!s.revision);
+  const checkingCloud = useProjectStore(s => s.verificationPending);
   const save = useProjectStore((s) => s.save);
   const saving = useProjectStore((s) => s.saving);
   const saveError = useProjectStore((s) => s.saveError);
@@ -107,7 +110,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
   const createProject = useProjectStore((s) => s.createProject);
   const backupStatus = useLocalBackupStore((s) => s.status);
   const backupError = useLocalBackupStore((s) => s.error);
-  const [showProjects, setShowProjects] = useState(false);
+  const [showProjects, setShowProjects] = useState<false | true | 'connect'>(false);
   const [copied, setCopied] = useState(false);
   const [nodeCopied, setNodeCopied] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
@@ -149,6 +152,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
       // the conservative dirty bit immediately.
       if (
         state.lastSavedHash !== previous.lastSavedHash ||
+        state.fileLink !== previous.fileLink ||
         state.projectId !== previous.projectId ||
         state.provider !== previous.provider
       ) check();
@@ -293,10 +297,18 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
     }
   };
 
-  const saveLabel = saving ? 'Saving...' : !user && !projectProvider ? 'Save local copy' : 'Save to cloud';
+  const provider = projectProvider ?? user?.provider;
+  const cloud = provider === 'google' ? 'Google Drive' : 'GitHub Gists';
+  const saveLabel = saving ? 'Saving...' : fileLink ? 'Save file' : provider ? `Save to ${cloud}` : 'Save local copy';
+  const saveDisabled = saving || pendingText || (!dirty && (!!fileLink || !!projectId || !tree) && !checkingCloud && !saveError);
+  const destinationStatus = fileLink
+    ? (saving ? 'Saving file…' : dirty ? 'Unsaved edits' : 'File saved')
+    : projectId ? (saveConflict || saveError ? 'Sync paused' : checkingCloud ? 'Checking cloud…'
+      : saving ? 'Syncing…' : dirty ? (hasRevision ? 'Sync pending' : 'Unsaved edits') : cloud) : null;
   const handleSave = async () => {
-    const local = !getCurrentProvider() && !projectProvider;
-    if (await save() && !local) useModalStore.getState().showToast('Saved to cloud');
+    if (await save() && !fileLink && provider && useProjectStore.getState().generation === generation) {
+      useModalStore.getState().showToast(`Saved to ${cloud}`);
+    }
   };
   const openConfigurations = () => { useConfigurationStore.getState().refreshBase(); setShowConfigurations(true); };
 
@@ -349,6 +361,9 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
         {activeConfigurationName && <button className="hidden md:block max-w-32 truncate rounded px-2 py-1 text-[11px]" style={{ background: 'var(--bg-elevated)', color: 'var(--accent-blue)' }} title={`Active configuration: ${activeConfigurationName}`} onClick={openConfigurations}>{activeConfigurationName}</button>}
         {pendingText ? (
           <span role="status" className="hidden md:inline text-[10px] whitespace-nowrap" style={{ color: 'var(--warning, #f59e0b)' }}>Text edit not applied</span>
+        ) : destinationStatus && backupStatus !== 'failed' && backupStatus !== 'conflict' ? (
+          <span role="status" title={fileLink?.handle.name ?? cloud} className="hidden md:inline text-[10px] whitespace-nowrap"
+                style={{ color: 'var(--text-muted)' }}>{destinationStatus}</span>
         ) : backupStatus !== 'idle' && (
           <span role="status" title={backupError ?? undefined} className="hidden md:inline text-[10px] whitespace-nowrap"
                 style={{ color: backupStatus === 'failed' ? 'var(--accent-red)' : 'var(--text-muted)' }}>
@@ -369,7 +384,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
         <IconBtn icon={<FilePlus size={14} />} title="New project" onClick={() => requestDocumentReplacement(createProject)} />
         <IconBtn icon={<FolderOpen size={14} />} title="Projects" onClick={() => setShowProjects(true)} />
         <IconBtn icon={<Upload size={14} />} title="Import mesh" onClick={() => setShowImportMesh(true)} />
-        <IconBtn icon={<Save size={14} />} title={saveLabel} onClick={handleSave} disabled={saving || !dirty || pendingText} />
+        <IconBtn icon={<Save size={14} />} title={saveLabel} onClick={handleSave} disabled={saveDisabled} />
         {projectId && <IconBtn icon={<History size={14} />} title="Project versions" onClick={() => setShowVersions(true)} />}
         <IconBtn icon={<SlidersHorizontal size={14} />} title="Configurations" onClick={openConfigurations} />
         {projectId && (
@@ -449,7 +464,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
                  maxHeight: 'calc(100dvh - 3.25rem - env(safe-area-inset-bottom, 0px))' }}>
             <OverflowItem label="New Project" onClick={() => { requestDocumentReplacement(createProject); setShowOverflow(false); }} />
             <OverflowItem label="Open Projects" onClick={() => { setShowProjects(true); setShowOverflow(false); }} />
-            <OverflowItem label={saveLabel} onClick={() => { handleSave(); setShowOverflow(false); }} disabled={saving || !dirty || pendingText} />
+            <OverflowItem label={saveLabel} onClick={() => { handleSave(); setShowOverflow(false); }} disabled={saveDisabled} />
             {projectId && <OverflowItem label="Project Versions" onClick={() => { setShowVersions(true); setShowOverflow(false); }} />}
             <OverflowItem label="Configurations & batch export" onClick={() => { openConfigurations(); setShowOverflow(false); }} />
             <OverflowDivider />
@@ -519,7 +534,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
             <OverflowDivider />
             <OverflowItem label="Settings" onClick={() => { setShowSettings(true); setShowOverflow(false); }} />
             {!user && (
-              <OverflowItem label="Sign In" onClick={() => { localStorage.removeItem('sinter_launched'); window.location.href = '/app'; }} />
+              <OverflowItem label="Sign In" onClick={() => { setShowOverflow(false); setShowProjects('connect'); }} />
             )}
           </div>
         )}
@@ -537,13 +552,13 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
         */}
         <IconBtn icon={<Settings size={14} />} title="Settings" onClick={() => setShowSettings(true)} />
         {!user && (
-          <a href="/app"
-             onClick={() => localStorage.removeItem('sinter_launched')}
+          <button type="button"
+             onClick={() => setShowProjects('connect')}
              className="text-[11px] px-3 py-1 rounded font-medium"
              style={{ background: 'var(--accent)', color: 'var(--bg-deep)' }}
           >
             Sign In
-          </a>
+          </button>
         )}
         {user && (
           <button onClick={() => setShowSettings(true)} title="Settings" aria-label="Account settings" className="flex items-center gap-2 rounded px-1.5 py-1"
@@ -595,10 +610,14 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
       </div>
     )}
 
-    {saveError && (
-      <div role="alert" aria-live="assertive" className="absolute top-12 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-lg shadow-lg text-sm"
+    {saveError && !showProjects && (
+      <div role="alert" aria-live="assertive" className="absolute top-12 left-1/2 -translate-x-1/2 z-50 flex flex-wrap max-w-[92vw] w-max items-center gap-2 px-4 py-2 rounded-lg shadow-lg text-sm"
            style={{ background: 'var(--accent-red)', color: '#fff' }}>
-        <span>{saveError}</span>
+        <span className="break-words">{saveError}</span>
+        {fileLink && <>
+          <button className="underline whitespace-nowrap tap-h" disabled={saving || pendingText} onClick={() => void saveFile()}>Save file as…</button>
+          <button className="underline tap-h" disabled={pendingText} onClick={downloadDocument}>Download</button>
+        </>}
         {saveConflict && <>
           <button className="underline whitespace-nowrap" onClick={() => void reloadRemote()}>Reload cloud</button>
           <button className="underline whitespace-nowrap" onClick={() => void saveAsCopy()}>Save as copy</button>
@@ -609,7 +628,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
     )}
 
     {shareError && (
-      <div role="alert" className="absolute top-12 left-1/2 -translate-x-1/2 z-50 flex items-center gap-2 px-4 py-2 rounded-lg shadow-lg text-sm"
+      <div role="alert" className="absolute top-12 left-1/2 -translate-x-1/2 z-50 flex flex-wrap max-w-[92vw] w-max items-center gap-2 px-4 py-2 rounded-lg shadow-lg text-sm"
            style={{ background: 'var(--accent-red)', color: '#fff' }}>
         <span>{shareError}</span>
         <button onClick={() => setShareError(null)} aria-label="Dismiss sharing error" className="ml-2 opacity-70 hover:opacity-100">&times;</button>
@@ -621,7 +640,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
            style={{ background: 'var(--accent-red)', color: '#fff' }}>
         <span>{backupError}</span>
         <button
-          onClick={() => triggerDownload(new Blob([useModelerStore.getState().toJSON()], { type: 'application/json' }), `${projectName}.json`)}
+          disabled={pendingText} onClick={downloadDocument}
           className="shrink-0 underline font-medium"
         >
           Download project
@@ -631,6 +650,7 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
 
     {showProjects && (
       <ProjectList
+        connect={showProjects === 'connect'}
         onClose={() => setShowProjects(false)}
         onLoaded={() => setShowProjects(false)}
         onImport={() => { setShowProjects(false); setShowImport(true); }}

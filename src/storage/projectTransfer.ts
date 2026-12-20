@@ -43,7 +43,7 @@ export async function moveCloudProjectToLocal(options: {
   destination: LocalProjectDestination;
   projectName: string;
   readSource: () => Promise<unknown>;
-  deleteSource: () => Promise<void>;
+  deleteSource: (revision: string) => Promise<void>;
   replaceExisting?: boolean;
 }): Promise<LocalMoveResult> {
   const { destination } = options;
@@ -72,7 +72,13 @@ export async function moveCloudProjectToLocal(options: {
   }
 
   try {
-    await options.deleteSource();
+    // Without a source revision the provider cannot safely remove the
+    // version we copied. Leave the cloud project and the verified copy.
+    if (!body || typeof body !== 'object' || !('revision' in body) ||
+        typeof body.revision !== 'string' || !body.revision.trim()) {
+      throw new Error('Cloud revision unavailable');
+    }
+    await options.deleteSource(body.revision);
     return { status: 'moved' };
   } catch (error) {
     return { status: 'copied', deleteError: error instanceof Error ? error : new Error(String(error)) };

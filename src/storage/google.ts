@@ -290,12 +290,13 @@ export const googleStorage: StorageProvider = {
     return { revision: res.headers.get('etag') ?? expectedRevision };
   },
 
-  async delete(token, externalId) {
+  async delete(token, externalId, expectedRevision) {
     await assertMarkedProject(token, externalId);
     const res = await fetch(`${DRIVE_API}/drive/v3/files/${externalId}`, {
       method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${token}`, ...(expectedRevision ? { 'If-Match': expectedRevision } : {}) },
     });
+    if (res.status === 409 || res.status === 412) throw new StorageConflictError();
     if (!res.ok && res.status !== 404) {
       throw new Error(`Drive delete failed (${res.status}): ${await res.text()}`);
     }

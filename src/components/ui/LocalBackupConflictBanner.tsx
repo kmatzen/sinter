@@ -1,18 +1,11 @@
 import { useEffect } from 'react';
-import { currentProjectJSON, useLocalBackupStore } from '../../store/localPersist';
-import { useModelerStore } from '../../store/modelerStore';
-import { saveLocalCopy, useProjectStore } from '../../store/projectStore';
+import { useLocalBackupStore } from '../../store/localPersist';
+import { downloadDocument, saveLocalCopy, useProjectStore } from '../../store/projectStore';
 import { useModalStore } from '../../store/modalStore';
-import { triggerDownload } from '../../utils/download';
 
 function warnBeforeLeaving(event: BeforeUnloadEvent) {
   event.preventDefault();
   event.returnValue = true;
-}
-
-function downloadCopy() {
-  const name = useModelerStore.getState().projectName || 'Untitled';
-  triggerDownload(new Blob([currentProjectJSON()], { type: 'application/json' }), `${name}-recovery.json`);
 }
 
 function confirmReload() {
@@ -42,7 +35,7 @@ export function LocalBackupConflictBanner() {
       <span>{conflict}</span>
       <button className="py-1 font-medium underline disabled:opacity-50" disabled={saving}
               onClick={() => { void saveLocalCopy(); }}>Keep a local copy</button>
-      <button className="py-1 font-medium underline" onClick={downloadCopy}>Download my copy</button>
+      <button className="py-1 font-medium underline" onClick={downloadDocument}>Download my copy</button>
       <button className="py-1 font-medium underline disabled:opacity-50" disabled={saving} onClick={confirmReload}>Reload latest</button>
     </div>
   );

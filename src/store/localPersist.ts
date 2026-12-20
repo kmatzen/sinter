@@ -3,7 +3,8 @@ import { v4 as uuid } from 'uuid';
 import { openBrowserDB, LOCAL_BACKUP_STORE } from '../storage/browserDb';
 import { useModelerStore } from './modelerStore';
 import { ensureConsent, hasConsent } from './consent';
-import { decodeProjectDocument, MAX_PROJECT_JSON_CHARS } from '../types/documentDecoder';
+import type { ProjectCheckpoint, ProviderName } from '../storage/types';
+import { decodeProjectDocument, MAX_PROJECT_JSON_CHARS, type DecodedProject } from '../types/documentDecoder';
 import { useViewportStore } from './viewportStore';
 import { useProjectComponentStore } from './componentLibrary';
 import { useConfigurationStore } from './configurationStore';
@@ -13,7 +14,25 @@ const LEGACY_STORAGE_KEY = 'sinter_local_project';
 const CURRENT_KEY = 'current';
 const PREVIOUS_KEY = 'previous';
 
+/** Only the browser's private recovery envelope carries this association.
+ * Neither the portable project JSON nor a transfer/import can supply one. */
+export interface LocalCloudLink {
+  provider: ProviderName;
+  accountId: string;
+  projectId: string;
+  remoteName: string;
+  revision: string;
+  dirty: boolean;
+}
+
+type BackupDetails = { checkpoints?: ProjectCheckpoint[]; cloud?: LocalCloudLink };
+type RestoreOptions = {
+  canRestore?: () => boolean;
+  onRestored?: (body: DecodedProject, cloud?: LocalCloudLink) => void;
+};
+
 export interface LocalBackupRecord {
+  cloud?: LocalCloudLink;
   json: string;
   savedAt: string;
   /** Pre-revision records use savedAt until their first successful replacement. */
@@ -198,7 +217,7 @@ function bestRecord({ current, previous }: LocalBackupSlots) {
   return { record: null, recovered: false };
 }
 
-export function currentProjectJSON(): string {
+export function currentProjectJSON(checkpoints: ProjectCheckpoint[] = []): string {
   const model = useModelerStore.getState();
   const viewport = useViewportStore.getState();
   const configuration = useConfigurationStore.getState();
@@ -208,6 +227,7 @@ export function currentProjectJSON(): string {
   // simultaneous copies large enough to cause visible GC pauses.
   return JSON.stringify({
     version: 2,
+    ...(checkpoints.length ? { checkpoints } : {}),
     projectName: model.projectName,
     tree: model.tree,
     parameters: configuration.baseParameters.length ? configuration.baseParameters : model.namedParameters,
@@ -224,7 +244,7 @@ export function currentProjectJSON(): string {
   });
 }
 
-export async function saveToLocal(): Promise<boolean> {
+export async function saveToLocal(details?: () => BackupDetails): Promise<boolean> {
   if (useLocalBackupStore.getState().status === 'conflict') return false;
   if (!hasConsent()) {
     if (consentRequested) return false;
@@ -233,7 +253,9 @@ export async function saveToLocal(): Promise<boolean> {
     if (!granted) return false;
   }
   try {
-    await writeBackup();
+    // Capture linkage and document together after any asynchronous consent.
+    cancelScheduledSave();
+    await writeBackup(undefined, details?.());
     return true;
   } catch {
     return false;
@@ -277,6 +299,9 @@ export async function openLocalBackup(apply: (json: string) => void): Promise<vo
     editVersion++;
     baseRevision = revision;
     markRestored(record, recovered);
+    // Opening the browser draft explicitly creates a local editing session.
+    // Do not reattach its former cloud project on the next startup.
+    if (record.cloud) await writeBackup(record.json);
   }
 }
 
@@ -309,9 +334,10 @@ function restoreProject(record: LocalBackupRecord) {
   useModelerStore.getState().fromJSON(record.json);
   useModelerStore.getState().resetDocument(decoded.tree, decoded.projectName, parametersForConfiguration(decoded.parameters, active));
   useConfigurationStore.getState().reset(decoded.configurations, decoded.activeConfigurationId, decoded.parameters);
+  return decoded;
 }
 
-export async function loadFromLocal(canRestore = () => true): Promise<boolean> {
+export async function loadFromLocal({ canRestore = () => true, onRestored }: RestoreOptions = {}): Promise<boolean> {
   const generation = startGeneration;
   try {
     const slots = await backend.read();
@@ -332,8 +358,10 @@ export async function loadFromLocal(canRestore = () => true): Promise<boolean> {
       return false;
     }
     if (!canRestore()) throw new LocalBackupConflict('A browser backup was found after you started editing. Your edits here are unsaved.');
-    restoreProject(record);
+    const body = restoreProject(record);
     markRestored(record, recovered);
+    // A fallback slot is a recovery copy, never an automatic upload source.
+    onRestored?.(body, recovered ? undefined : record.cloud);
     return true;
   } catch (error) {
     if (generation !== startGeneration) return false;
@@ -356,13 +384,18 @@ export async function writeLocalBackupJSON(json: string): Promise<void> {
   await writeBackup(json);
 }
 
-async function writeBackup(json?: string): Promise<void> {
+async function writeBackup(json?: string, { checkpoints, cloud }: BackupDetails = {}): Promise<void> {
   if (useLocalBackupStore.getState().status === 'conflict') throw new LocalBackupConflict();
   const version = ++editVersion;
   const savedAt = new Date().toISOString();
   useLocalBackupStore.setState({ status: 'saving', error: null });
   try {
-    await commit({ json: json ?? currentProjectJSON(), savedAt, validated: true });
+    let snapshot = json ?? currentProjectJSON(checkpoints);
+    // Large historical meshes must not push an otherwise restorable draft
+    // over the decoder limit. A verified cloud link can recover its ledger.
+    if (!json && checkpoints?.length && snapshot.length > MAX_PROJECT_JSON_CHARS) snapshot = currentProjectJSON();
+    if (snapshot.length > MAX_PROJECT_JSON_CHARS) throw new Error('Project exceeds the browser backup size limit');
+    await commit({ json: snapshot, savedAt, validated: true, ...(cloud ? { cloud } : {}) });
     if (version === editVersion) {
       useLocalBackupStore.setState({ status: 'saved', error: null, lastSavedAt: savedAt });
     } else {
@@ -387,7 +420,7 @@ export async function deleteLocalBackup(): Promise<void> {
   }
 }
 
-export async function startLocalAutoSave(write: () => Promise<unknown> = saveToLocal): Promise<void> {
+export async function startLocalAutoSave(write: () => Promise<unknown> = saveToLocal, options: RestoreOptions = {}): Promise<void> {
   if (unsubscribers.length) return;
   const generation = ++startGeneration;
   // Subscribe before the asynchronous read. A fast edit during startup must
@@ -428,7 +461,10 @@ export async function startLocalAutoSave(write: () => Promise<unknown> = saveToL
   const unsubComponents = useProjectComponentStore.subscribe(schedule);
   const unsubConfigurations = useConfigurationStore.subscribe(schedule);
   unsubscribers = [unsubModeler, unsubViewport, unsubComponents, unsubConfigurations];
-  const restored = await loadFromLocal(() => !editedDuringRestore);
+  const restored = await loadFromLocal({
+    ...options,
+    canRestore: () => !editedDuringRestore && (options.canRestore?.() ?? true),
+  });
   restoring = false;
   if (generation === startGeneration && !restored && editedDuringRestore) schedule();
 }

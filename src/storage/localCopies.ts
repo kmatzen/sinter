@@ -1,3 +1,4 @@
+import type { LocalProjectDestination } from './projectTransfer';
 import { decodeProjectDocument, MAX_PROJECT_JSON_CHARS } from '../types/documentDecoder';
 import { LOCAL_BACKUP_STORE, openBrowserDB } from './browserDb';
 
@@ -29,13 +30,14 @@ async function changeCopy(id: string, copy?: { meta: LocalCopy; json: string }):
   });
 }
 
-export async function createLocalCopy(json: string): Promise<void> {
+export async function createLocalCopy(json: string): Promise<string> {
   // A replacement can immediately discard the editor state. Only allow a
   // snapshot that can be read back with the regular project decoder.
   if (json.length > MAX_PROJECT_JSON_CHARS) throw new Error('Project exceeds the supported file size');
   const { projectName } = decodeProjectDocument(JSON.parse(json));
   const meta = { id: crypto.randomUUID(), name: projectName, savedAt: new Date().toISOString() };
   await changeCopy(meta.id, { meta, json });
+  return meta.id;
 }
 
 export async function listLocalCopies(): Promise<LocalCopy[]> {
@@ -67,4 +69,15 @@ export async function readLocalCopy(id: string): Promise<string> {
 
 export function deleteLocalCopy(id: string): Promise<void> {
   return changeCopy(id);
+}
+
+// A transfer owns a new independent copy. The editor's next autosave must
+// never replace the only remaining version of a project moved off the cloud.
+export function newLocalCopyDestination(): LocalProjectDestination {
+  let id: string | undefined;
+  return {
+    read: async () => id ? readLocalCopy(id) : null,
+    write: async json => { id = await createLocalCopy(json); },
+    clear: async () => { if (id) await deleteLocalCopy(id); },
+  };
 }
