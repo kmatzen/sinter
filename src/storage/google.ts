@@ -1,3 +1,4 @@
+import { cachedFolder, cacheFolder, forgetFolder } from './providerCache';
 import { StorageConflictError, type StorageProvider, type ProjectMeta, type ProjectFileBody } from './types';
 import { decodeProjectFileBody, MAX_PROJECT_JSON_CHARS } from '../types/documentDecoder';
 
@@ -8,22 +9,6 @@ const FOLDER_MARKER_KEY = 'sinterFolder';
 const FOLDER_MARKER_VALUE = 'projects-v1';
 const PROJECT_MARKER_KEY = 'sinterProject';
 const PROJECT_MARKER_VALUE = 'document-v1';
-const MAX_FOLDER_CACHE_ENTRIES = 4;
-
-// A provider token identifies the signed-in account for this in-memory cache.
-// Keeping one global id allowed an account switch to reuse another account's
-// folder until logout happened to clear it.
-const cachedFolderIds = new Map<string, string>();
-
-function cacheFolder(token: string, folderId: string): void {
-  cachedFolderIds.delete(token);
-  cachedFolderIds.set(token, folderId);
-  while (cachedFolderIds.size > MAX_FOLDER_CACHE_ENTRIES) {
-    const oldest = cachedFolderIds.keys().next().value;
-    if (oldest === undefined) break;
-    cachedFolderIds.delete(oldest);
-  }
-}
 
 function authHeaders(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
@@ -121,10 +106,10 @@ async function markFolder(token: string, folderId: string, signal?: AbortSignal)
 }
 
 async function getOrCreateFolder(token: string, signal?: AbortSignal): Promise<string> {
-  const cached = cachedFolderIds.get(token);
+  const cached = cachedFolder(token);
   if (cached) {
     if (await validateCachedFolder(token, cached, signal)) return cached;
-    cachedFolderIds.delete(token);
+    forgetFolder(token);
   }
 
   const marked = await findFolders(
@@ -352,7 +337,3 @@ export const googleStorage: StorageProvider = {
     return (data.permissions || []).some((p: { type: string }) => p.type === 'anyone');
   },
 };
-
-export function clearGoogleCache() {
-  cachedFolderIds.clear();
-}

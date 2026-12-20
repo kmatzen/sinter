@@ -28,6 +28,19 @@ describe('polygon profile extrusion', () => {
     expect(profileFeatureSize(parseProfile(JSON.stringify({ outer: [[0, 0], [10, 0], [5, 0.2]], holes: [] })))).toBeCloseTo(0.2);
   });
 
+  it('keeps the correct sign one floating-point step from a straight profile edge', () => {
+    // Reduced from classifyCell seed -342545155. Nudging the ray upward
+    // reversed the sign just below both horizontal edges of this square.
+    const node: SDFNode = {
+      kind: 'extrude', depth: 1, plane: 'xz',
+      profile: { outer: [[-1, -1], [1, -1], [1, 1], [-1, 1]], holes: [] },
+    };
+    const outside: [number, number, number] = [0, 0, -1 - Number.EPSILON];
+    expect(evaluateInterval(node, { min: outside, max: outside }).lo).toBeGreaterThan(0);
+    expect(evaluateSDF(node, outside)).toBeGreaterThan(0);
+    expect(evaluateSDF(node, [0, 0, 1 - Number.EPSILON / 2])).toBeLessThan(0);
+  });
+
   it('supports asymmetric extents, taper, and thin walls', () => {
     const solid = parseProfile(JSON.stringify({ outer: [[-5, -4], [5, -4], [5, 4], [-5, 4]], holes: [] }));
     const oneSided: SDFNode = { kind: 'extrude', profile: solid, depth: 4, zMin: 0, zMax: 4 };

@@ -89,7 +89,7 @@ For lettering use {"kind":"textpath","params":{"size":12,"depth":2},"data":{"tex
 - **chamfer**: \`{ distance }\` — approximate planar bevel; quality follows the child field
 - **draft**: \`{ axis, angle, reference }\` — signed taper along 0=X, 1=Y, or 2=Z; reference plane stays fixed
 - **twist**: \`{ axis, angle, origin, extent }\` — bounded axial twist; angle is total signed degrees
-- **bend**: \`{ axis, direction, angle, origin, extent }\` — bounded circular bend; axis and direction must differ
+- **bend**: \`{ axis, direction, angle, origin, extent }\` — bend over a centered span, with straight tangent ends. Use distinct axes. Keep the inner edge at least 10% of the radius away from the bend center. Reduce the angle or increase the extent if the bend folds.
 - **halfSpace**: \`{ axis, position }\` — planar cut (axis: 0=X, 1=Y, 2=Z)
 
 ### Transforms (1 child)

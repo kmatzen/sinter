@@ -29,9 +29,66 @@ describe('mesh conformance', () => {
     expect(result.sourceToMeshMax).toBeGreaterThan(1);
   });
 
-  it('is explicitly inconclusive when no source surface is sampled', () => {
+  it('fails a known forward breach even when no source crossing was sampled', () => {
     const result = verifyMeshConformance(octahedron(), { kind: 'sphere', radius: 100 }, bbox, 1, { sourceGrid: 6 });
+    expect(result.sourceSamples).toBe(0);
+    expect(result.status).toBe('failed');
+    expect(result.maxDeviation).toBe(result.meshToSourceMax);
+    expect(result.maxDeviation).toBeGreaterThan(98);
+  });
+
+  it('keeps incomplete coverage inconclusive only in the absence of a known breach', () => {
+    const budget = { sourceCoverageComplete: false, sourcePoints: [[1, 0, 0] as [number, number, number]] };
+    expect(verifyMeshConformance(octahedron(), sphere, bbox, 0.7, budget).status).toBe('inconclusive');
+    expect(verifyMeshConformance(octahedron(3), sphere, bbox, 0.7, budget).status).toBe('failed');
+  });
+
+  it('retains a reverse breach alongside an unresolved sample', () => {
+    const partial = octahedron();
+    partial.indices = partial.indices.slice(0, 3);
+    const result = verifyMeshConformance(partial, sphere, bbox, 0.7, {
+      sourcePoints: [[NaN, 0, 0], [-1, 0, 0]],
+    });
+    expect(result.status).toBe('failed');
+    expect(result.sourceSamples).toBe(1);
+    expect(result.meshToSourceMax).toBeLessThan(0.7);
+    expect(result.sourceToMeshMax).toBeCloseTo(Math.sqrt(1.5), 10);
+    expect(result.maxDeviation).toBe(result.sourceToMeshMax);
+    expect(Number.isFinite(result.rmsDeviation)).toBe(true);
+  });
+
+  it('does not turn missing source evidence into a pass or contaminate other components', () => {
+    const partial = verifyMeshConformance(octahedron(), sphere, bbox, 0.7, { sourcePoints: [[NaN, 0, 0], [1, 0, 0]] });
+    expect(partial.status).toBe('inconclusive');
+    expect(partial.sourceSamples).toBe(1);
+    const result = verifyMeshConformance(octahedron(), sphere, bbox, 0.7, { sourcePoints: [[NaN, 0, 0]] });
     expect(result.status).toBe('inconclusive');
+    expect(result.sourceSamples).toBe(0);
+    const other = verifyMeshConformance(octahedron(), sphere, bbox, 0.7, { sourcePoints: [[1, 0, 0]] });
+    const combined = combineConformance([result, other]);
+    expect(combined.status).toBe('inconclusive');
+    expect(combined.sourceToMeshRms).toBe(0);
+    expect(combined.sourceToMeshMax).toBe(0);
+    expect(Number.isFinite(combined.maxDeviation)).toBe(true);
+    expect(Number.isFinite(combined.rmsDeviation)).toBe(true);
+  });
+
+  it('checks nonfinite vertices even outside the mesh sampling stride', () => {
+    const mesh = octahedron();
+    mesh.positions[3] = NaN;
+    expect(() => verifyMeshConformance(mesh, sphere, bbox, 0.7, {
+      maxMeshSamples: 4, sourcePoints: [],
+    })).toThrow(/non-finite vertex/i);
+  });
+
+  it('handles a zero-length triangle edge without losing a reverse distance', () => {
+    const segment: MeshResult = {
+      positions: new Float32Array([-1, 0, 0, -1, 0, 0, 1, 0, 0]),
+      normals: new Float32Array(9), indices: new Uint32Array([0, 1, 2]),
+    };
+    const result = verifyMeshConformance(segment, sphere, bbox, 0.7, { sourcePoints: [[0, 1, 0]] });
+    expect(result.sourceToMeshMax).toBe(1);
+    expect(result.status).toBe('failed');
   });
 
   it('reports physical distance for anisotropically scaled fields', () => {
@@ -94,5 +151,15 @@ describe('mesh conformance', () => {
     expect(result.surfaceBlocks).toBeGreaterThan(2);
     expect(result.coverageComplete).toBe(false);
     expect(result.points).toHaveLength(2);
+  });
+
+  it('marks non-finite grid edges as unsampled and keeps valid crossings', () => {
+    const grid = new Float32Array(8).fill(1);
+    grid[0] = -1;
+    grid[1] = NaN;
+    const result = sampleActiveGridSurface(grid, 2, bbox, { nb: 1, bits: new Uint8Array([1]) }, 8);
+    expect(result.coverageComplete).toBe(false);
+    expect(result.points).toHaveLength(2);
+    expect(result.points.flat().every(Number.isFinite)).toBe(true);
   });
 });

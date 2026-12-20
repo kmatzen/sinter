@@ -1,11 +1,11 @@
 import { unionPlan, type Branch } from './bvh';
-import { cannotImprove } from './pruning';
+import { cannotImprove, type Guard } from './pruning';
 import type { SDFNode, Vec3 } from './types';
 import { hasGlyphOutlines, SDF_PARAM_EPSILON } from './types';
 import { sampleMeshField } from './meshField';
 import { linearWindow, circularWindow } from './patternWindow';
-import { computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
-import { axisIndex, inverseBendPoint } from './bend';
+import { bendInfo, computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
+import { axisIndex, limitBendStep, sourceU, sourceV } from './bend';
 import { extrudeDistance, profilePlaneCoordinates, revolveDistance } from './profile';
 
 /**
@@ -35,16 +35,86 @@ function cachedFieldScale(node: SDFNode): number {
 
 /** Convert a conservative implicit field into a local world-space distance. */
 function localDistance(node: SDFNode, px: number, py: number, pz: number): number {
-  const raw = evalAt(node, px, py, pz);
   const maxCorrection = cachedFieldScale(node);
-  if (maxCorrection <= 1 + 1e-9) return raw;
+  if (maxCorrection <= 1 + 1e-9) return evalAt(node, px, py, pz);
+  // Different children can report distances at different scales. Taking
+  // the minimum first makes the gradient correction jump at the switch,
+  // punching a gap in an otherwise continuous round, shell or offset.
+  if (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON) {
+    return hardUnion(node, px, py, pz, localDistance);
+  }
+  // A pattern is a union of rigid copies. Correct each draft or bend
+  // before selecting the nearest instance.
+  if ((node.kind === 'linearPattern' || node.kind === 'circularPattern') && (node.child.kind === 'draft' || node.child.kind === 'bend')) {
+    return patternDistance(node, px, py, pz, localDistance);
+  }
+  if (node.kind === 'draft') return draftDistance(node, px, py, pz, true);
+  if (node.kind === 'bend' && Math.abs(node.angle) > SDF_PARAM_EPSILON && !bendInfo(node).rigid) {
+    // A switch between a box guard and a ray step creates a spurious
+    // normal. Measure the child before those guards, keeping the result
+    // inside distanceI's interval for the actual step.
+    const step = evalAt(node, px, py, pz);
+    const distance = bendProbe(node, px, py, pz);
+    const end = step * maxCorrection;
+    return Math.max(Math.min(step, end), Math.min(Math.max(step, end), distance));
+  }
+  return correctedDistance(node, px, py, pz, maxCorrection, evalAt);
+}
+
+// Extend the axial coordinate smoothly into the unsupported region.
+// Inward of the innermost radius, taper the rate of change from 1 to 0.
+// This keeps atan2 away from its singularity even on the centerline.
+// Never use this extension to classify the solid or advance a ray.
+function bendProbe(node: Extract<SDFNode, { kind: 'bend' }>, x: number, y: number, z: number): number {
+  const { axis, direction, frame, innerRadius, innerEdge } = bendInfo(node);
+  const u = (axis === 0 ? x : axis === 1 ? y : z) - node.origin;
+  const w = frame.sign * (direction === 0 ? x : direction === 1 ? y : z);
+  const v = sourceV(frame, u, w);
+  const s = Math.max(0, v - innerEdge);
+  const shift = s < innerRadius ? s * s / (2 * innerRadius) : s - innerRadius / 2;
+  const axial = node.origin + sourceU(frame, u, w - shift / frame.cos);
+  const radial = frame.sign * v;
+  const qx = axis === 0 ? axial : direction === 0 ? radial : x;
+  const qy = axis === 1 ? axial : direction === 1 ? radial : y;
+  const qz = axis === 2 ? axial : direction === 2 ? radial : z;
+  const scale = cachedFieldScale(node.child);
+  return scale <= 1 + 1e-9 ? evalAt(node.child, qx, qy, qz)
+    : correctedDistance(node.child, qx, qy, qz, scale, evalAt);
+}
+
+function correctedDistance<T extends SDFNode>(
+  node: T, px: number, py: number, pz: number, maxCorrection: number,
+  sample: (node: T, x: number, y: number, z: number) => number,
+): number {
+  const raw = sample(node, px, py, pz);
   const e = 1e-3;
-  const gx = (evalAt(node, px + e, py, pz) - evalAt(node, px - e, py, pz)) / (2 * e);
-  const gy = (evalAt(node, px, py + e, pz) - evalAt(node, px, py - e, pz)) / (2 * e);
-  const gz = (evalAt(node, px, py, pz + e) - evalAt(node, px, py, pz - e)) / (2 * e);
+  const gx = (sample(node, px + e, py, pz) - sample(node, px - e, py, pz)) / (2 * e);
+  const gy = (sample(node, px, py + e, pz) - sample(node, px, py - e, pz)) / (2 * e);
+  const gz = (sample(node, px, py, pz + e) - sample(node, px, py, pz - e)) / (2 * e);
   const gradient = Math.hypot(gx, gy, gz);
   const correction = Math.max(1, Math.min(maxCorrection, 1 / Math.max(gradient, 1e-9)));
   return raw * correction;
+}
+
+type Draft = Extract<SDFNode, { kind: 'draft' }>;
+
+function draftWall(node: Draft, x: number, y: number, z: number): number {
+  const coordinate = node.axis === 'x' ? x : node.axis === 'z' ? z : y;
+  const slope = Math.tan(node.angle * Math.PI / 180);
+  return (localDistance(node.child, x, y, z) - slope * (coordinate - node.reference)) / cachedFieldScale(node);
+}
+
+function draftDistance(node: Draft, x: number, y: number, z: number, correct: boolean): number {
+  if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) {
+    return correct ? localDistance(node.child, x, y, z) : evalAt(node.child, x, y, z);
+  }
+  const bounds = computeBounds(node.child);
+  const coordinate = node.axis === 'x' ? x : node.axis === 'z' ? z : y;
+  const index = axisIndex(node.axis);
+  // The caps are already world distances. Correct the sloped wall alone,
+  // before taking the maximum, to keep its gradient independent of the cap.
+  const wall = correct ? correctedDistance(node, x, y, z, cachedFieldScale(node), draftWall) : draftWall(node, x, y, z);
+  return Math.max(wall, bounds.min[index] - coordinate, coordinate - bounds.max[index]);
 }
 
 /** Approximate dilation by an octahedral tool, which produces planar bevels. */
@@ -86,23 +156,92 @@ function inverseRotation(node: Extract<SDFNode, { kind: 'transform' }>): Float64
 
 // Outside a group's box the largest axis gap lower-bounds every member's
 // scaled field. Inside, a negative value is possible, so always descend.
-function lowerBound(group: Branch, x: number, y: number, z: number): number {
-  const { min, max, magnitude, scale } = group.box;
+function lowerBound(box: Guard, x: number, y: number, z: number): number {
+  const { min, max, magnitude, scale } = box;
   const gap = Math.max(min[0] - x, x - max[0], min[1] - y, y - max[1], min[2] - z, z - max[2]) - magnitude * 1e-10;
   return gap > 0 ? gap / scale : -Infinity;
 }
 
-function visit(group: Branch, x: number, y: number, z: number, best: number): number {
+function visit(group: Branch, x: number, y: number, z: number, best: number, sample: typeof evalAt): number {
   if ('parts' in group) {
-    for (const part of group.parts) best = Math.min(best, evalAt(part, x, y, z));
+    for (const part of group.parts) best = Math.min(best, sample(part, x, y, z));
     return best;
   }
   const { left, right } = group;
-  const a = lowerBound(left, x, y, z), b = lowerBound(right, x, y, z);
+  const a = lowerBound(left.box, x, y, z), b = lowerBound(right.box, x, y, z);
   if (Math.min(a, b) > best) return best;
-  best = visit(a <= b ? left : right, x, y, z, best);
+  best = visit(a <= b ? left : right, x, y, z, best, sample);
   if (Math.max(a, b) > best) return best;
-  return visit(a <= b ? right : left, x, y, z, best);
+  return visit(a <= b ? right : left, x, y, z, best, sample);
+}
+
+// Outside an operand's box, local correction can only increase its positive
+// distance. The same pruning guards work for raw and corrected samples.
+function hardUnion(node: Extract<SDFNode, { kind: 'union' }>, x: number, y: number, z: number, sample: typeof evalAt): number {
+  if (node.a.kind === 'union' || node.b.kind === 'union') {
+    const plan = unionPlan(node);
+    if (plan) {
+      let best = visit(plan.root, x, y, z, Infinity, sample);
+      for (const part of plan.always) best = Math.min(best, sample(part, x, y, z));
+      return best;
+    }
+  }
+  const a = sample(node.a, x, y, z);
+  if (cannotImprove(node.b, x, y, z, a)) return a;
+  return Math.min(a, sample(node.b, x, y, z));
+}
+
+function patternDistance(
+  node: Extract<SDFNode, { kind: 'linearPattern' | 'circularPattern' }>,
+  px: number, py: number, pz: number, sample: typeof evalAt,
+): number {
+  switch (node.kind) {
+    case 'linearPattern': {
+      // Domain repetition over a window sized from the child's own extent, so
+      // an offset or wider-than-spacing child still finds its nearest copy.
+      const axLen = Math.hypot(node.axis[0], node.axis[1], node.axis[2]);
+      if (axLen < 1e-8) return sample(node.child, px, py, pz);
+      const { axis: nax, lo, hi, width, guard } = linearWindow(node);
+      const dot = px * nax[0] + py * nax[1] + pz * nax[2];
+      let index = 0;
+      if (guard) {
+        // Seed the full search with a nearby candidate to tighten pruning.
+        index = Math.min(Math.max(Math.round((dot - (lo + hi) / 2) / node.spacing), 0), node.count - 1);
+      } else if (width < node.count) {
+        index = Math.min(Math.max(Math.floor((dot - hi) / node.spacing) - 1, 0), node.count - width);
+      }
+      let best = Infinity;
+      for (let j = 0; j < width; j++) {
+        const offset = index * node.spacing;
+        const x = px - nax[0] * offset, y = py - nax[1] * offset, z = pz - nax[2] * offset;
+        if (!guard || lowerBound(guard, x, y, z) <= best) best = Math.min(best, sample(node.child, x, y, z));
+        if (++index === node.count) index = 0;
+      }
+      return best;
+    }
+    case 'circularPattern': {
+      const { isX, isZ, loAng, hiAng, sector, width, rotations, guard } = circularWindow(node);
+      const u = isX ? py : px, v = isZ ? py : pz;
+      let index = 0;
+      if (width < node.count || guard) {
+        const angle = Math.atan2(v, u);
+        const first = guard ? Math.round((angle - (loAng + hiAng) / 2) / sector)
+          : Math.floor((angle - hiAng) / sector) - 1;
+        index = first % node.count;
+        if (index < 0) index += node.count;
+      }
+      // Use the same rotations as interval evaluation, even on the axis.
+      let best = Infinity;
+      for (let j = 0; j < width; j++) {
+        const c = rotations[2 * index], s = rotations[2 * index + 1];
+        const a = u * c - v * s, b = u * s + v * c;
+        const x = isX ? px : a, y = isX ? a : isZ ? b : py, z = isZ ? pz : b;
+        if (!guard || lowerBound(guard, x, y, z) <= best) best = Math.min(best, sample(node.child, x, y, z));
+        if (++index === node.count) index = 0;
+      }
+      return best;
+    }
+  }
 }
 
 export function evalAt(node: SDFNode, px: number, py: number, pz: number): number {
@@ -180,22 +319,11 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     case 'revolve':
       return revolveDistance(node.profile, node.axis, node.angle, [px, py, pz], node.plane, node.frame);
     case 'union': {
-      if (node.k <= SDF_PARAM_EPSILON && (node.a.kind === 'union' || node.b.kind === 'union')) {
-        const plan = unionPlan(node);
-        if (plan) {
-          let best = visit(plan.root, px, py, pz, Infinity);
-          for (const part of plan.always) best = Math.min(best, evalAt(part, px, py, pz));
-          return best;
-        }
-      }
+      if (node.k <= SDF_PARAM_EPSILON) return hardUnion(node, px, py, pz, evalAt);
       const a = evalAt(node.a, px, py, pz);
-      if (node.k <= SDF_PARAM_EPSILON && cannotImprove(node.b, px, py, pz, a)) return a;
       const b = evalAt(node.b, px, py, pz);
-      if (node.k > SDF_PARAM_EPSILON) {
-        const h = Math.max(0, Math.min(1, 0.5 + 0.5 * (b - a) / node.k));
-        return b + (a - b) * h - node.k * h * (1 - h);
-      }
-      return Math.min(a, b);
+      const h = Math.max(0, Math.min(1, 0.5 + 0.5 * (b - a) / node.k));
+      return b + (a - b) * h - node.k * h * (1 - h);
     }
     case 'subtract': {
       const a = evalAt(node.a, px, py, pz);
@@ -236,16 +364,8 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     case 'chamfer':
       if (node.distance <= SDF_PARAM_EPSILON) return evalAt(node.child, px, py, pz);
       return chamferDistance(node.child, node.distance, px, py, pz);
-    case 'draft': {
-      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evalAt(node.child, px, py, pz);
-      const bounds = computeBounds(node.child);
-      const coordinate = node.axis === 'x' ? px : node.axis === 'z' ? pz : py;
-      const index = node.axis === 'x' ? 0 : node.axis === 'z' ? 2 : 1;
-      const slope = Math.tan(node.angle * Math.PI / 180);
-      const wall = (localDistance(node.child, px, py, pz) - slope * (coordinate - node.reference)) /
-        (cachedFieldScale(node.child) * MODIFIER_DISTANCE_SAFETY * Math.hypot(1, slope));
-      return Math.max(wall, bounds.min[index] - coordinate, coordinate - bounds.max[index]);
-    }
+    case 'draft':
+      return draftDistance(node, px, py, pz, false);
     case 'twist': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evalAt(node.child, px, py, pz);
       const coordinate = node.axis === 'x' ? px : node.axis === 'z' ? pz : py;
@@ -260,8 +380,25 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evalAt(node.child, px, py, pz);
-      const q = inverseBendPoint([px, py, pz], axisIndex(node.axis), axisIndex(node.direction), node.angle, node.origin, node.extent);
-      return evalAt(node.child, q[0], q[1], q[2]) / cachedFieldScale(node);
+      const { axis, direction, frame, innerRadius, innerEdge, bounds, rigid } = bendInfo(node);
+      if (rigid) return evalAt(rigid, px, py, pz);
+      const u = (axis === 0 ? px : axis === 1 ? py : pz) - node.origin;
+      const w = frame.sign * (direction === 0 ? px : direction === 1 ? py : pz);
+      const v = sourceV(frame, u, w);
+      const s = v - innerEdge;
+      // A radial limit alone would let large outer offsets grow without
+      // bound along the unaffected axis. Keep the world box as a lower bound.
+      const { min, max } = bounds;
+      const floor = Math.max(s, min[0] - px, px - max[0], min[1] - py, py - max[1], min[2] - pz, pz - max[2]);
+      if (s >= innerRadius) return floor;
+      const axial = node.origin + sourceU(frame, u, w);
+      const radial = frame.sign * v;
+      const d = evalAt(node.child,
+        axis === 0 ? axial : direction === 0 ? radial : px,
+        axis === 1 ? axial : direction === 1 ? radial : py,
+        axis === 2 ? axial : direction === 2 ? radial : pz,
+      ) / cachedFieldScale(node);
+      return Math.max(floor, limitBendStep(d, s, innerRadius));
     }
     case 'transform': {
       // Inverse transform the point: R^-1((p - t) / s).
@@ -290,59 +427,9 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
         node.axes[1] ? Math.abs(py) : py,
         node.axes[2] ? Math.abs(pz) : pz,
       );
-    case 'linearPattern': {
-      // Domain repetition over a window sized from the child's own extent, so
-      // an offset or wider-than-spacing child still finds its nearest copy.
-      const axLen = Math.hypot(node.axis[0], node.axis[1], node.axis[2]);
-      if (axLen < 1e-8) return evalAt(node.child, px, py, pz);
-      const { axis: nax, hi, width } = linearWindow(node);
-      const dot = px * nax[0] + py * nax[1] + pz * nax[2];
-      // First instance whose span can reach p, backed off by one.
-      const base = Math.min(
-        Math.max(Math.floor((dot - hi) / node.spacing) - 1, 0),
-        node.count - width,
-      );
-      let best = Infinity;
-      for (let j = 0; j < width; j++) {
-        const offset = (base + j) * node.spacing;
-        const d = evalAt(
-          node.child,
-          px - nax[0] * offset,
-          py - nax[1] * offset,
-          pz - nax[2] * offset,
-        );
-        if (d < best) best = d;
-      }
-      return best;
-    }
-    case 'circularPattern': {
-      // Angular domain repetition over a window sized from the child's angular
-      // extent.  Instances tile the full turn, so the index needs no clamping —
-      // rotating by any integer multiple of the sector stays in the pattern.
-      const { isX, isZ, hiAng, sector, width } = circularWindow(node);
-      let angle: number, radius: number;
-      if (isX) {
-        angle = Math.atan2(pz, py);
-        radius = Math.sqrt(py ** 2 + pz ** 2);
-      } else if (isZ) {
-        angle = Math.atan2(py, px);
-        radius = Math.sqrt(px ** 2 + py ** 2);
-      } else {
-        angle = Math.atan2(pz, px);
-        radius = Math.sqrt(px ** 2 + pz ** 2);
-      }
-      const base = Math.floor((angle - hiAng) / sector) - 1;
-      let best = Infinity;
-      for (let j = 0; j < width; j++) {
-        const a = angle - (base + j) * sector;
-        const c = Math.cos(a), s = Math.sin(a);
-        const d = isX ? evalAt(node.child, px, radius * c, radius * s)
-                : isZ ? evalAt(node.child, radius * c, radius * s, pz)
-                :       evalAt(node.child, radius * c, py, radius * s);
-        if (d < best) best = d;
-      }
-      return best;
-    }
+    case 'linearPattern':
+    case 'circularPattern':
+      return patternDistance(node, px, py, pz, evalAt);
     case 'halfSpace': {
       const v = node.axis === 'x' ? px : node.axis === 'y' ? py : pz;
       const d = v - node.position;

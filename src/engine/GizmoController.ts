@@ -3,12 +3,17 @@ import * as THREE from 'three';
 import { TransformControls } from '../lib/TransformControls.js';
 import type { ThreeEngine } from './ThreeEngine';
 import { useModelerStore } from '../store/modelerStore';
+import { useModalStore } from '../store/modalStore';
 import { useTreeUiStore } from '../store/treeUiStore';
 import { useViewportStore } from '../store/viewportStore';
 import type { SDFNodeUI } from '../types/operations';
 import { v4 as uuidv4 } from 'uuid';
-import { nodeWorldBounds } from './nodeBounds';
+import { findAncestorPath, nodeWorldBounds } from './nodeBounds';
 import type { GizmoPivotMode } from '../store/viewportStore';
+import { bendRate, forwardBendPoint, inverseBendPoint } from '../worker/sdf/bend';
+import { SDF_PARAM_EPSILON } from '../worker/sdf/types';
+import { toSDFNode } from '../worker/sdf/convert';
+import { ModelingEnvelopeError, validateModelingEnvelope } from '../worker/sdf/modelingEnvelope';
 
 function findNode(tree: SDFNodeUI, id: string): SDFNodeUI | null {
   if (tree.id === id) return tree;
@@ -57,26 +62,7 @@ function getAncestorPath(tree: SDFNodeUI, id: string): SDFNodeUI[] {
 
 const DEG = Math.PI / 180;
 
-function getAncestorMatrix(tree: SDFNodeUI, id: string): THREE.Matrix4 {
-  const path = getAncestorPath(tree, id);
-  const mat = new THREE.Matrix4();
-  for (let i = 0; i < path.length - 1; i++) {
-    const node = path[i];
-    if (node.kind === 'translate') {
-      mat.multiply(new THREE.Matrix4().makeTranslation(node.params.x || 0, node.params.y || 0, node.params.z || 0));
-    } else if (node.kind === 'rotate') {
-      mat.multiply(new THREE.Matrix4().makeRotationFromEuler(
-        new THREE.Euler((node.params.x || 0) * DEG, (node.params.y || 0) * DEG, (node.params.z || 0) * DEG)
-      ));
-    } else if (node.kind === 'scale') {
-      mat.multiply(new THREE.Matrix4().makeScale(node.params.x || 1, node.params.y || 1, node.params.z || 1));
-    }
-  }
-  return mat;
-}
-
-function getFullMatrix(tree: SDFNodeUI, id: string): THREE.Matrix4 {
-  const path = getAncestorPath(tree, id);
+function pathMatrix(path: SDFNodeUI[]): THREE.Matrix4 {
   const mat = new THREE.Matrix4();
   for (const node of path) {
     if (node.kind === 'translate') {
@@ -91,6 +77,47 @@ function getFullMatrix(tree: SDFNodeUI, id: string): THREE.Matrix4 {
   }
   return mat;
 }
+
+function isBend(node: SDFNodeUI): boolean {
+  return node.kind === 'bend' && Math.abs(node.params.angle) > SDF_PARAM_EPSILON;
+}
+
+// A bent path has no single world matrix. Map a point through each ancestor
+// in evaluation order, including the renderer's X-then-Y-then-Z rotations.
+function mapBentPoint(path: SDFNodeUI[], point: THREE.Vector3, inverse: boolean): THREE.Vector3 {
+  const result = point.clone();
+  for (const node of inverse ? path : [...path].reverse()) {
+    const p = node.params;
+    if (isBend(node)) {
+      const map = inverse ? inverseBendPoint : forwardBendPoint;
+      result.fromArray(map(result.toArray(), p.axis, p.direction, p.angle, p.origin, p.extent));
+      // A wide U's bounds center can lie between the overlapping tails.
+      // There the inverse jumps sides even on a tiny move across the axis.
+      if (inverse && result.getComponent(p.direction) * bendRate(p.angle, p.extent) >= 1) {
+        throw new ModelingEnvelopeError('the pivot is at or past the bend center. Choose Object origin or move the Bend node.');
+      }
+    } else if (node.kind === 'translate') {
+      result.addScaledVector(new THREE.Vector3(p.x, p.y, p.z), inverse ? -1 : 1);
+    } else if (node.kind === 'rotate') {
+      const rotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(p.x * DEG, p.y * DEG, p.z * DEG, 'ZYX'));
+      result.applyQuaternion(inverse ? rotation.invert() : rotation);
+    } else if (node.kind === 'scale') {
+      const scale = new THREE.Vector3(p.x, p.y, p.z);
+      if (inverse) result.divide(scale);
+      else result.multiply(scale);
+    }
+  }
+  return result;
+}
+
+function worldOrigin(tree: SDFNodeUI, id: string) {
+  const path = getAncestorPath(tree, id);
+  return path.some(isBend)
+    ? mapBentPoint(path, new THREE.Vector3(), false)
+    : new THREE.Vector3().setFromMatrixPosition(pathMatrix(path));
+}
+
+const BEND_GUIDANCE = 'Move one part in World space, or select the Bend node to transform the whole shape.';
 
 function selectedRoots(tree: SDFNodeUI, ids: string[]): string[] {
   const selected = new Set(ids.filter((id) => !!findNode(tree, id)));
@@ -131,18 +158,35 @@ function transformNode(
   return result;
 }
 
-/** Apply one world-space affine delta to independent selected subtrees. */
+/** Apply a world delta, tracking the grabbed point for a move inside a bend. */
 export function applyWorldSelectionDelta(
   tree: SDFNodeUI,
   rootIds: string[],
   worldDelta: THREE.Matrix4,
   wrapperIds: Map<string, [string, string, string]>,
+  pivot?: THREE.Vector3,
 ): SDFNodeUI {
   const replacements = new Map<string, SDFNodeUI>();
   for (const id of rootIds) {
     const node = findNode(tree, id);
     if (!node) continue;
-    const ancestor = getAncestorMatrix(tree, id);
+    const path = findAncestorPath(tree, id)!;
+    if (path.some(isBend)) {
+      if (rootIds.length !== 1 || !worldDelta.clone().setPosition(0, 0, 0).equals(new THREE.Matrix4())) {
+        throw new Error(BEND_GUIDANCE);
+      }
+      // Invert both endpoints from the original drag snapshot. Transforming
+      // the delta as a vector would only be correct on a straight tail.
+      const start = pivot ?? worldOrigin(tree, id);
+      const end = start.clone().applyMatrix4(worldDelta);
+      const move = mapBentPoint(path, end, true).sub(mapBentPoint(path, start, true));
+      replacements.set(id, transformNode(node, new THREE.Matrix4().makeTranslation(move), wrapperIds.get(id)!));
+      const result = replaceNodes(tree, replacements);
+      const root = toSDFNode(result);
+      if (root) validateModelingEnvelope(root);
+      return result;
+    }
+    const ancestor = pathMatrix(path);
     const localDelta = ancestor.clone().invert().multiply(worldDelta).multiply(ancestor);
     replacements.set(id, transformNode(node, localDelta, wrapperIds.get(id)!));
   }
@@ -158,11 +202,11 @@ export function selectionPivot(
 ): THREE.Vector3 {
   if (mode === 'custom') return new THREE.Vector3(...custom);
   if (mode === 'object-origin') {
-    return new THREE.Vector3().setFromMatrixPosition(getFullMatrix(tree, primaryId));
+    return worldOrigin(tree, primaryId);
   }
   const ids = mode === 'bounds-center' ? [primaryId] : selectedRoots(tree, selectedIds);
   const bounds = ids.map((id) => nodeWorldBounds(tree, id)).filter((box): box is Exclude<typeof box, null> => box !== null);
-  if (!bounds.length) return new THREE.Vector3().setFromMatrixPosition(getFullMatrix(tree, primaryId));
+  if (!bounds.length) return worldOrigin(tree, primaryId);
   return new THREE.Vector3(
     (Math.min(...bounds.map((box) => box.min[0])) + Math.max(...bounds.map((box) => box.max[0]))) / 2,
     (Math.min(...bounds.map((box) => box.min[1])) + Math.max(...bounds.map((box) => box.max[1]))) / 2,
@@ -193,7 +237,7 @@ export function snapTranslationToObjects(
   for (const axis of [0, 1, 2] as const) targets.push({ axis, value: 0, label: `world origin ${'XYZ'[axis]}` });
   const visit = (node: SDFNodeUI) => {
     if (!related(node) && node.enabled && node.kind !== '_empty') {
-      const origin = new THREE.Vector3().setFromMatrixPosition(getFullMatrix(tree, node.id));
+      const origin = worldOrigin(tree, node.id);
       const bounds = nodeWorldBounds(tree, node.id);
       for (const axis of [0, 1, 2] as const) {
         targets.push({ axis, value: origin.getComponent(axis), label: `${node.label || node.kind} origin ${'XYZ'[axis]}` });
@@ -240,6 +284,8 @@ export class GizmoController {
   private shiftHeld = false;
   private lastGizmoMode = 'none';
   private lastGizmoSpace: 'world' | 'local';
+  private bendGuarded = false;
+  private bendPivot = false;
   private groupDrag: {
     tree: SDFNodeUI;
     roots: string[];
@@ -280,7 +326,7 @@ export class GizmoController {
         const { tree, selectedNodeIds } = useModelerStore.getState();
         const { gizmoPivot, objectSnapEnabled } = useViewportStore.getState();
         const roots = tree ? selectedRoots(tree, selectedNodeIds) : [];
-        if (tree && roots.length && (roots.length > 1 || gizmoPivot !== 'object-origin' || objectSnapEnabled)) {
+        if (tree && roots.length && (this.bendPivot || roots.length > 1 || gizmoPivot !== 'object-origin' || objectSnapEnabled)) {
           this.transformObj.updateMatrixWorld(true);
           this.groupDrag = {
             tree,
@@ -358,7 +404,15 @@ export class GizmoController {
 
     const selectedNode = tree && selectedId ? findNode(tree, selectedId) : null;
     const isLocked = selectedIds.some((id) => useTreeUiStore.getState().lockedNodeIds.has(id));
-    const isVisible = !!selectedNode && !isLocked && gizmoMode !== 'none';
+    const vs = useViewportStore.getState();
+    const withinBend = !!tree && selectedIds.some((id) => findAncestorPath(tree, id)?.some(isBend));
+    // Rotation, scaling and rigid groups have no exact inverse through a
+    // nonlinear bend. Keep those operations available on the Bend itself.
+    const blocked = withinBend && !isLocked && gizmoMode !== 'none' &&
+      (selectedIds.length > 1 || gizmoMode !== 'translate' || vs.gizmoSpace !== 'world');
+    if (blocked && !this.bendGuarded) useModalStore.getState().showToast(BEND_GUIDANCE);
+    this.bendGuarded = blocked;
+    const isVisible = !!selectedNode && !isLocked && !blocked && gizmoMode !== 'none';
 
     this.controls.visible = isVisible;
     this.controls.enabled = isVisible;
@@ -372,7 +426,6 @@ export class GizmoController {
     }
 
     // Update snap
-    const vs = useViewportStore.getState();
     if (vs.gizmoSpace !== this.lastGizmoSpace) {
       this.controls.setSpace(vs.gizmoSpace);
       this.lastGizmoSpace = vs.gizmoSpace;
@@ -393,10 +446,11 @@ export class GizmoController {
     this.transformObj.quaternion.identity();
     this.transformObj.scale.set(1, 1, 1);
 
-    if (selectedIds.length > 1 || gizmoPivot !== 'object-origin' || objectSnapEnabled) {
+    this.bendPivot = withinBend || !!selectedNode && isBend(selectedNode);
+    if (this.bendPivot || selectedIds.length > 1 || gizmoPivot !== 'object-origin' || objectSnapEnabled) {
       this.transformObj.position.copy(selectionPivot(tree, selectedIds, selectedId, gizmoPivot, customPivot));
       if (vs.gizmoSpace === 'local') {
-        const world = getFullMatrix(tree, selectedId);
+        const world = pathMatrix(getAncestorPath(tree, selectedId));
         world.decompose(new THREE.Vector3(), this.transformObj.quaternion, new THREE.Vector3());
       }
       this.ancestorGroup.updateMatrixWorld(true);
@@ -404,7 +458,7 @@ export class GizmoController {
     }
 
     if (transformNode) {
-      const ancestorMat = getAncestorMatrix(tree, transformNode.id);
+      const ancestorMat = pathMatrix(findAncestorPath(tree, transformNode.id)!);
       this.ancestorGroup.applyMatrix4(ancestorMat);
 
       const p = transformNode.params;
@@ -416,7 +470,7 @@ export class GizmoController {
         this.transformObj.scale.set(p.x || 1, p.y || 1, p.z || 1);
       }
     } else {
-      const fullMat = getFullMatrix(tree, selectedId);
+      const fullMat = pathMatrix(getAncestorPath(tree, selectedId));
       this.ancestorGroup.applyMatrix4(fullMat);
     }
 
@@ -448,12 +502,20 @@ export class GizmoController {
         useModelerStore.getState().setTree(this.groupDrag.tree, { preserveSelection: true });
         return;
       }
-      useModelerStore.getState().setTree(applyWorldSelectionDelta(
-        this.groupDrag.tree,
-        this.groupDrag.roots,
-        delta,
-        this.groupDrag.wrapperIds,
-      ), { preserveSelection: true });
+      try {
+        const next = applyWorldSelectionDelta(
+          this.groupDrag.tree,
+          this.groupDrag.roots,
+          delta,
+          this.groupDrag.wrapperIds,
+          new THREE.Vector3().setFromMatrixPosition(this.groupDrag.startMatrix),
+        );
+        useModelerStore.getState().setTree(next, { preserveSelection: true });
+      } catch (error) {
+        if (!(error instanceof ModelingEnvelopeError)) throw error;
+        // Keep the last valid drag frame when crossing the curvature center.
+        useModalStore.getState().showToast(error.message);
+      }
       return;
     }
     const tree = useModelerStore.getState().tree;
@@ -503,7 +565,7 @@ export class GizmoController {
   }
 
   setVisible(visible: boolean) {
-    this.controls.visible = visible;
+    this.controls.visible = visible && this.controls.enabled;
     this.ancestorGroup.visible = visible;
   }
 

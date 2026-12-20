@@ -22,12 +22,8 @@ function closedBoxSTL(): Buffer {
 
 async function enterModeler(page: import('@playwright/test').Page) {
   await page.goto('/', { waitUntil: 'domcontentloaded' });
-  const accept = page.getByRole('button', { name: /^Accept/ });
-  if (await accept.isVisible({ timeout: 1_000 }).catch(() => false)) await accept.click();
   await page.getByRole('button', { name: /Start Modeling/i }).first().click();
-  if (await accept.isVisible({ timeout: 1_000 }).catch(() => false)) await accept.click();
-  const withoutAccount = page.getByRole('button', { name: /Continue without account/i });
-  if (await withoutAccount.isVisible({ timeout: 2_000 }).catch(() => false)) await withoutAccount.click();
+  await page.getByRole('button', { name: 'Accept & continue' }).click();
   await expect(page.getByTestId('modeler-app')).toBeVisible();
   // Headless Firefox on GitHub's software-only runner may expose no WebGL2.
   // The DOM editor and CPU export path must remain usable through that
@@ -35,9 +31,12 @@ async function enterModeler(page: import('@playwright/test').Page) {
   // browsers and by the CPU↔GLSL numeric parity suite.
 }
 
-async function discardIfAsked(page: import('@playwright/test').Page) {
-  const discard = page.getByRole('button', { name: 'Discard' });
-  if (await discard.isVisible({ timeout: 1_000 }).catch(() => false)) await discard.click();
+async function startEmptyProject(page: import('@playwright/test').Page) {
+  // A guest's local copy leaves the working draft open. Wait for its
+  // replacement so the next shape can't be joined to the previous tree.
+  await page.getByRole('button', { name: 'New project' }).click();
+  await page.getByRole('alertdialog').getByRole('button', { name: 'Discard', exact: true }).click();
+  await expect(page.getByRole('treeitem')).toHaveCount(0);
 }
 
 test('boot, edit, undo, save interception, import, and export', async ({ page }) => {
@@ -58,18 +57,19 @@ test('boot, edit, undo, save interception, import, and export', async ({ page })
   await page.keyboard.press('Control+s');
   await expect(page.getByText('Local copy saved in Projects', { exact: true })).toBeVisible();
 
-  await page.getByRole('button', { name: 'New project' }).click();
-  await discardIfAsked(page);
+  await startEmptyProject(page);
   await page.getByRole('button', { name: 'Import mesh' }).click();
   await page.getByLabel('Mesh file').setInputFiles({
     name: 'box.stl', mimeType: 'model/stl', buffer: closedBoxSTL(),
   });
   await page.getByRole('button', { name: 'Import approximately' }).click();
+  await expect(page.getByRole('dialog', { name: 'Import mesh' })).toBeHidden();
   await expect(page.getByRole('treeitem', { name: /Imported Mesh/ })).toBeVisible();
 
-  await page.getByRole('button', { name: 'New project' }).click();
-  await discardIfAsked(page);
+  await startEmptyProject(page);
   await page.getByRole('button', { name: 'Add Box' }).click();
+  await expect(page.getByRole('treeitem')).toHaveCount(1);
+  await expect(page.getByRole('treeitem', { name: 'Box', exact: true })).toBeVisible();
   await page.getByRole('combobox', { name: 'Export resolution' }).selectOption('128');
   const exportButton = page.getByRole('button', { name: 'Export STL' });
   await expect(exportButton).toBeEnabled({ timeout: 30_000 });

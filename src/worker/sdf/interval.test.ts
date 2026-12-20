@@ -54,6 +54,30 @@ const frac = fc.tuple(
 );
 
 describe('the interval enclosure contains the pointwise field', () => {
+  it('includes the fifth copy of a scaled circular pattern at its bounds corner', () => {
+    // Regression from the random-tree property. The angular window covered
+    // four copies. The omitted copy has the smallest *scaled* field value.
+    const tree: SDFNode = {
+      kind: 'circularPattern', axis: [1, 0, 0], count: 5,
+      child: {
+        kind: 'transform', tx: 0, ty: -0.4467205913401564, tz: 0,
+        rx: 0, ry: 0, rz: 0, sx: 0.1, sy: 0.30908239929303905, sz: 0.1,
+        child: {
+          kind: 'union', k: 0,
+          a: { kind: 'extrude', depth: 1, plane: 'xy',
+            profile: { outer: [[-1, -1], [1, -1], [1, 1], [-1, 1]], holes: [] } },
+          b: { kind: 'box', size: [2, 2, 2] },
+        },
+      },
+    };
+    const p = computeBounds(tree).min;
+    const iv = evaluateInterval(tree, { min: p, max: p });
+    const d = evaluateSDF(tree, p);
+    expect(d).toBeCloseTo(0.3950823727952734, 14);
+    expect(d).toBeGreaterThanOrEqual(iv.lo);
+    expect(d).toBeLessThanOrEqual(iv.hi);
+  });
+
   it('contains a tapered extrusion through nested circular bounds', () => {
     const extrude: SDFNode = { kind: 'extrude', depth: 1, zMin: 0, zMax: 1, taper: 0.13635827358218355, wallThickness: 0,
       profile: { outer: [[-2, -2], [2, -2], [2, 2], [-2, 2]], holes: [] } };

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearGoogleCache, googleStorage } from './google';
+import { googleStorage } from './google';
+import { clearProviderCaches } from './providerCache';
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -7,7 +8,7 @@ function json(body: unknown, status = 200): Response {
 
 describe('Google Drive storage', () => {
   beforeEach(() => {
-    clearGoogleCache();
+    clearProviderCaches();
     vi.restoreAllMocks();
   });
 

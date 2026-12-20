@@ -8,6 +8,18 @@ import { expectedChildren } from '../types/operations';
 import { toSDFNode } from '../worker/sdf/convert';
 import { generateSDFFunction, transformUniformValues } from '../worker/sdf/codegen';
 import { computeBounds } from '../worker/sdf/bounds';
+import { validateModelingEnvelope } from '../worker/sdf/modelingEnvelope';
+
+// UI subtrees are immutable. Cache this check so ordinary transform drags
+// can still patch uniforms without walking or converting unchanged siblings.
+const bendPresence = new WeakMap<SDFNodeUI, boolean>();
+function containsBend(node: SDFNodeUI): boolean {
+  const cached = bendPresence.get(node);
+  if (cached !== undefined) return cached;
+  const result = node.enabled && (node.kind === 'bend' || node.children.some(containsBend));
+  bendPresence.set(node, result);
+  return result;
+}
 
 /** Changed nodes, only when object-identity changes are confined to transform params. */
 function transformEdits(before: SDFNodeUI | null, after: SDFNodeUI | null): SDFNodeUI[] | null {
@@ -70,7 +82,10 @@ export function optimisticUniformDisplay(
 ) {
   if (!tree || !current) return null;
   try {
-    const edits = previousTree ? transformEdits(previousTree, tree) : null;
+    // Moving a child changes its bend's radius limit, scale and bounds.
+    // previousTree may itself still be awaiting validation by the worker.
+    const hasBend = containsBend(tree);
+    const edits = previousTree && !hasBend ? transformEdits(previousTree, tree) : null;
     const fastPatch = edits ? transformParamPatch(edits, current) : null;
     if (fastPatch) {
       const min: [number, number, number] = [Infinity, Infinity, Infinity];
@@ -97,6 +112,7 @@ export function optimisticUniformDisplay(
     }
     const root = toSDFNode(tree);
     if (!root) return null;
+    if (hasBend) validateModelingEnvelope(root);
     const compiled = generateSDFFunction(root, { hotSourceIds });
     if (!allowShaderChange && (compiled.glsl !== current.glsl || compiled.paramCount !== current.paramCount)) return null;
     const bounds = computeBounds(root);

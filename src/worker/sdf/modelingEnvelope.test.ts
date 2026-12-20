@@ -60,6 +60,15 @@ describe('resolved modeling envelope', () => {
     )).toThrow(ModelingEnvelopeError);
   });
 
+  it('rejects sections wholly beyond the bend center in either direction', () => {
+    for (const sign of [-1, 1]) {
+      const child = transform(box([2, 8, 2]), { tx: sign * 12 });
+      const folded: SDFNode = { kind: 'bend', child, axis: 'y', direction: 'x', angle: sign * 90, origin: 0, extent: 10 };
+      expect(() => validateModelingEnvelope(folded)).toThrow(/beyond the bend center/i);
+      expect(() => validateModelingEnvelope({ ...folded, angle: -folded.angle })).not.toThrow();
+    }
+  });
+
   it('rejects a bend whose radius approaches the child cross-section', () => {
     const singular: SDFNode = { kind: 'bend', child: box([20, 20, 20]), axis: 'y', direction: 'x', angle: 90, origin: 0, extent: 10 };
     expect(() => validateModelingEnvelope(singular)).toThrow(/bend radius intersects or approaches/i);

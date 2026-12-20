@@ -56,7 +56,7 @@ function makeStorageStub(): Storage {
 
 vi.stubGlobal('localStorage', makeStorageStub());
 
-const { useChatStore } = await import('./chatStore');
+const { useChatStore, buildModelProposal } = await import('./chatStore');
 const { useModelerStore } = await import('./modelerStore');
 
 /** A reply in the shape the system prompt asks for. */
@@ -73,6 +73,15 @@ function respondWith(chunks: string[]) {
     return chunks.join('');
   });
 }
+
+const bentSphere = (x: number): SDFNodeUI => ({
+  id: 'bend', kind: 'bend', label: 'Bend', enabled: true,
+  params: { axis: 1, direction: 0, angle: 170, origin: 0, extent: 20 },
+  children: [{
+    id: 'move', kind: 'translate', label: 'Move', enabled: true, params: { x, y: 30, z: 0 },
+    children: [{ id: 'sphere', kind: 'sphere', label: 'Sphere', enabled: true, params: { radius: 1 }, children: [] }],
+  }],
+});
 
 const messages = () => useChatStore.getState().messages;
 const lastMessage = () => messages()[messages().length - 1];
@@ -144,6 +153,42 @@ describe('chatStore.sendMessage', () => {
     expect(useModelerStore.getState().tree?.params.width).toBe(10);
     expect(useChatStore.getState().pendingProposal).toBeNull();
     expect(lastMessage().actionError).toMatch(/no empty child input/);
+  });
+
+  it('rejects a move beyond the bend center before offering a proposal', async () => {
+    const base = bentSphere(0);
+    useModelerStore.getState().resetDocument(base, 'Model');
+    respondWith([JSON.stringify({ action: 'modify', changes: [{ update: 'move', params: { x: 9 } }] })]);
+    await useChatStore.getState().sendMessage('move the sphere');
+    expect(useChatStore.getState().pendingProposal).toBeNull();
+    expect(lastMessage().actionError).toMatch(/bend radius/);
+    expect(useModelerStore.getState().tree).toEqual(base);
+  });
+
+  it('preflights resolved replacements and checks again on apply without touching history', () => {
+    const tree = bentSphere(0);
+    tree.children[0].expressions = { x: '3 * 3' };
+    expect(() => buildModelProposal({ action: 'replace', tree }, null)).toThrow(/bend radius/);
+
+    const proposal = buildModelProposal({ action: 'replace', tree: bentSphere(0) }, null);
+    proposal.tree!.children[0].params.x = 9;
+    useChatStore.setState({ pendingProposal: proposal });
+    const history = useModelerStore.getState().history;
+    useChatStore.getState().applyProposal();
+    expect(useChatStore.getState().proposalError).toMatch(/bend radius/);
+    expect(useModelerStore.getState().tree).toBeNull();
+    expect(useModelerStore.getState().history).toBe(history);
+  });
+
+  it('allows incomplete operations and validates the final result of multi-step edits', () => {
+    const base = bentSphere(0);
+    const partial = buildModelProposal({ action: 'modify', changes: [{ remove: 'move', params: {} }] }, base);
+    expect(partial.tree?.children).toEqual([]);
+    const moved = buildModelProposal({ action: 'modify', changes: [
+      { update: 'move', params: { x: 9 } },
+      { update: 'bend', params: { extent: 60 } },
+    ] }, base);
+    expect(moved.tree?.children[0].params.x).toBe(9);
   });
 
   it('refuses to apply a proposal after the user edits its base model', async () => {

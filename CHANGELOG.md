@@ -12,6 +12,11 @@
 
 ### Fixed
 
+- Steep bends keep both straight ends in the viewport and in exported meshes. Moving a child in World space tracks the bent part. Invalid bends are caught before live previews or AI proposals replace valid geometry.
+- Export sampling accounts for compression on the inside of a bend. Known geometry errors fail verification even when other samples are inconclusive.
+- Tapered profiles, repeated shapes and rounded drafts retain material near their bounds.
+- The landing page defers the 3D demo and offscreen images. Shortcut help stays reachable on short screens, and tablet menus show their selected values.
+
 - Continuous gizmo/property edits now commit as one undo step on release.
 - Stale evaluations and exports can no longer masquerade as current geometry.
 - Cloud conflicts, partial saves, project moves, failed saves, and recovery boundaries preserve retryable user work.

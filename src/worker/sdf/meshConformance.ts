@@ -33,6 +33,7 @@ export function sampleActiveGridSurface(grid: Float32Array, res: number, bbox: B
   const r2 = res * res;
   const representatives: Vec3[] = [];
   const extras: Vec3[] = [];
+  let coverageComplete = true;
   let extraSeen = 0;
   let random = 0x51f15e;
   const nextRandom = () => (random = (Math.imul(random, 1664525) + 1013904223) >>> 0) / 0x1_0000_0000;
@@ -43,6 +44,7 @@ export function sampleActiveGridSurface(grid: Float32Array, res: number, bbox: B
   ];
   const value = (x: number, y: number, z: number) => grid[z * r2 + y * res + x];
   const crossing = (a: Vec3, av: number, b: Vec3, bv: number): Vec3 | null => {
+    if (!Number.isFinite(av) || !Number.isFinite(bv)) { coverageComplete = false; return null; }
     if ((av < 0) === (bv < 0)) return null;
     const t = av / (av - bv);
     return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
@@ -81,7 +83,7 @@ export function sampleActiveGridSurface(grid: Float32Array, res: number, bbox: B
   }
   return {
     points: representatives.concat(extras.slice(0, maxSamples - representatives.length)),
-    coverageComplete: true,
+    coverageComplete,
     surfaceBlocks: representatives.length,
   };
 }
@@ -95,11 +97,13 @@ function pointTriangleDistance(p: Vec3, a: Vec3, b: Vec3, c: Vec3): number {
   const bp = sub(p, b), d3 = dot(ab, bp), d4 = dot(ac, bp);
   if (d3 >= 0 && d4 <= d3) return Math.hypot(...bp);
   const vc = d1 * d4 - d3 * d2;
-  if (vc <= 0 && d1 >= 0 && d3 <= 0) { const v = d1 / (d1 - d3); return Math.hypot(...sub(p, [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]])); }
+  // Coincident endpoints can make the projection 0/0. Let a remaining
+  // edge or vertex determine the distance for that collapsed triangle.
+  if (vc <= 0 && d1 >= 0 && d3 <= 0 && d1 > d3) { const v = d1 / (d1 - d3); return Math.hypot(...sub(p, [a[0] + v * ab[0], a[1] + v * ab[1], a[2] + v * ab[2]])); }
   const cp = sub(p, c), d5 = dot(ab, cp), d6 = dot(ac, cp);
   if (d6 >= 0 && d5 <= d6) return Math.hypot(...cp);
   const vb = d5 * d2 - d1 * d6;
-  if (vb <= 0 && d2 >= 0 && d6 <= 0) { const w = d2 / (d2 - d6); return Math.hypot(...sub(p, [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]])); }
+  if (vb <= 0 && d2 >= 0 && d6 <= 0 && d2 > d6) { const w = d2 / (d2 - d6); return Math.hypot(...sub(p, [a[0] + w * ac[0], a[1] + w * ac[1], a[2] + w * ac[2]])); }
   const va = d3 * d6 - d5 * d4;
   if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
     const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
@@ -114,6 +118,7 @@ function vertex(mesh: MeshResult, index: number): Vec3 {
 }
 
 function nearestMeshDistance(mesh: MeshResult, point: Vec3): number {
+  if (!point.every(Number.isFinite)) return NaN;
   let best = Infinity;
   for (let i = 0; i < mesh.indices.length; i += 3) {
     best = Math.min(best, pointTriangleDistance(point, vertex(mesh, mesh.indices[i]), vertex(mesh, mesh.indices[i + 1]), vertex(mesh, mesh.indices[i + 2])));
@@ -137,11 +142,17 @@ function implicitSurfaceDistance(sdf: SDFNode, p: Vec3, tolerance: number): numb
   const dy = evaluateSDF(sdf, [p[0], p[1] + e, p[2]]) - evaluateSDF(sdf, [p[0], p[1] - e, p[2]]);
   const dz = evaluateSDF(sdf, [p[0], p[1], p[2] + e]) - evaluateSDF(sdf, [p[0], p[1], p[2] - e]);
   const gradient = Math.hypot(dx, dy, dz) / (2 * e);
+  if (!Number.isFinite(gradient)) return NaN;
   return Math.abs(raw) / Math.max(gradient, 1e-9);
 }
 
 /** Deterministic, bounded bidirectional surface sampling in physical millimeters. */
 export function verifyMeshConformance(mesh: MeshResult, sdf: SDFNode, bbox: BBox, tolerance: number, budget: ConformanceBudget = {}): ExportConformance {
+  // A malformed exported vertex is a definite error, even when omitted by
+  // the sample stride. Avoid feeding it into the nearest-triangle search.
+  for (let i = 0; i < mesh.positions.length; i++) {
+    if (!Number.isFinite(mesh.positions[i])) throw new Error(`Export mesh contains a non-finite vertex at index ${Math.floor(i / 3)}`);
+  }
   const maxMesh = budget.maxMeshSamples ?? 4096;
   const meshValues: number[] = [];
   const triangleCount = mesh.indices.length / 3;
@@ -157,6 +168,7 @@ export function verifyMeshConformance(mesh: MeshResult, sdf: SDFNode, bbox: BBox
   // Brute-force point-to-triangle distance is exact, but quadratic. Keep the
   // total bounded independent of mesh size; cancellation terminates the worker.
   const maxSource = conformanceSourceBudget(mesh, budget);
+  let coverageComplete = budget.sourceCoverageComplete !== false;
   const values = new Float64Array(budget.sourcePoints ? 0 : n * n * n);
   const at = (x: number, y: number, z: number) => (z * n + y) * n + x;
   const point = (x: number, y: number, z: number): Vec3 => [
@@ -167,6 +179,7 @@ export function verifyMeshConformance(mesh: MeshResult, sdf: SDFNode, bbox: BBox
   for (let z = 0; !budget.sourcePoints && z < n; z++) for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) values[at(x, y, z)] = evaluateSDF(sdf, point(x, y, z));
   const crossings: Vec3[] = budget.sourcePoints?.slice(0, maxSource) ?? [];
   const addEdge = (a: Vec3, av: number, b: Vec3, bv: number) => {
+    if (!Number.isFinite(av) || !Number.isFinite(bv)) { coverageComplete = false; return; }
     if ((av < 0) === (bv < 0) || crossings.length >= maxSource) return;
     const t = av / (av - bv);
     crossings.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]);
@@ -177,17 +190,21 @@ export function verifyMeshConformance(mesh: MeshResult, sdf: SDFNode, bbox: BBox
     if (y + 1 < n) addEdge(p, v, point(x, y + 1, z), values[at(x, y + 1, z)]);
     if (z + 1 < n) addEdge(p, v, point(x, y, z + 1), values[at(x, y, z + 1)]);
   }
-  const sourceValues = crossings.map((p) => nearestMeshDistance(mesh, p));
-  const forward = stats(meshValues), reverse = stats(sourceValues);
-  const combined = [...meshValues, ...sourceValues];
-  const all = stats(combined);
-  const finite = Number.isFinite(all.max) && meshValues.length > 0 && sourceValues.length > 0 && budget.sourceCoverageComplete !== false;
+  // Incomplete sampling prevents verification, but cannot invalidate a
+  // measured breach. Only resolved distances enter the maxima, RMS and counts.
+  const sourceValues = crossings.map((p) => nearestMeshDistance(mesh, p)).filter(Number.isFinite);
+  const validMeshValues = meshValues.filter(Number.isFinite);
+  const forward = stats(validMeshValues), reverse = stats(sourceValues);
+  const all = stats([...validMeshValues, ...sourceValues]);
+  const complete = coverageComplete && validMeshValues.length > 0 && sourceValues.length > 0 &&
+    validMeshValues.length === meshValues.length && sourceValues.length === crossings.length;
+  const failed = Number.isFinite(all.max) && all.max > tolerance;
   return {
-    status: !finite ? 'inconclusive' : all.max <= tolerance ? 'verified' : 'failed', tolerance,
+    status: failed ? 'failed' : complete ? 'verified' : 'inconclusive', tolerance,
     meshToSourceMax: forward.max, meshToSourceRms: forward.rms,
     sourceToMeshMax: reverse.max, sourceToMeshRms: reverse.rms,
     maxDeviation: all.max, rmsDeviation: all.rms,
-    meshSamples: meshValues.length, sourceSamples: sourceValues.length,
+    meshSamples: validMeshValues.length, sourceSamples: sourceValues.length,
   };
 }
 
@@ -195,20 +212,28 @@ export function combineConformance(parts: ExportConformance[]): ExportConformanc
   if (!parts.length) throw new Error('No conformance results to combine');
   const meshSamples = parts.reduce((sum, part) => sum + part.meshSamples, 0);
   const sourceSamples = parts.reduce((sum, part) => sum + part.sourceSamples, 0);
+  // A direction without samples uses Infinity as the unavailable sentinel.
+  // It contributes no squared error and cannot overwrite a measured maximum.
+  const maxOf = (key: 'meshToSourceMax' | 'sourceToMeshMax' | 'maxDeviation') => {
+    const known = parts.map((part) => part[key]).filter(Number.isFinite);
+    return known.length ? Math.max(...known) : Infinity;
+  };
   const sumSquares = (key: 'meshToSourceRms' | 'sourceToMeshRms', count: 'meshSamples' | 'sourceSamples') =>
-    parts.reduce((sum, part) => sum + part[key] ** 2 * part[count], 0);
+    parts.reduce((sum, part) => part[count] ? sum + part[key] ** 2 * part[count] : sum, 0);
+  const meshSquares = sumSquares('meshToSourceRms', 'meshSamples');
+  const sourceSquares = sumSquares('sourceToMeshRms', 'sourceSamples');
   const total = meshSamples + sourceSamples;
   const status = parts.some((part) => part.status === 'failed') ? 'failed'
     : parts.some((part) => part.status === 'inconclusive') ? 'inconclusive' : 'verified';
   return {
     status,
     tolerance: Math.max(...parts.map((part) => part.tolerance)),
-    meshToSourceMax: Math.max(...parts.map((part) => part.meshToSourceMax)),
-    meshToSourceRms: Math.sqrt(sumSquares('meshToSourceRms', 'meshSamples') / Math.max(1, meshSamples)),
-    sourceToMeshMax: Math.max(...parts.map((part) => part.sourceToMeshMax)),
-    sourceToMeshRms: Math.sqrt(sumSquares('sourceToMeshRms', 'sourceSamples') / Math.max(1, sourceSamples)),
-    maxDeviation: Math.max(...parts.map((part) => part.maxDeviation)),
-    rmsDeviation: Math.sqrt((sumSquares('meshToSourceRms', 'meshSamples') + sumSquares('sourceToMeshRms', 'sourceSamples')) / Math.max(1, total)),
+    meshToSourceMax: maxOf('meshToSourceMax'),
+    meshToSourceRms: meshSamples ? Math.sqrt(meshSquares / meshSamples) : Infinity,
+    sourceToMeshMax: maxOf('sourceToMeshMax'),
+    sourceToMeshRms: sourceSamples ? Math.sqrt(sourceSquares / sourceSamples) : Infinity,
+    maxDeviation: maxOf('maxDeviation'),
+    rmsDeviation: total ? Math.sqrt((meshSquares + sourceSquares) / total) : Infinity,
     meshSamples, sourceSamples,
   };
 }

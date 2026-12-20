@@ -1,4 +1,4 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig } from '@playwright/test';
 
 const localChromium = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
   ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
@@ -60,13 +60,11 @@ export default defineConfig({
       use: { browserName: 'webkit' },
     },
     {
-      // A desktop WebKit run cannot expose phone-only input and viewport
-      // regressions. This remains emulation—not a substitute for the physical
-      // Safari release record in docs/browser-support.md—but gives every PR a
-      // bounded check of Sinter's core iPhone interaction path.
+      // The spec applies the iPhone and iPad descriptors separately. Keep
+      // this project neutral so neither context inherits the other's screen.
       name: 'ios-webkit-smoke',
       testMatch: /ios-webkit-smoke\.spec\.ts/,
-      use: { ...devices['iPhone 13'], browserName: 'webkit' },
+      use: { browserName: 'webkit' },
     },
     {
       // Golden images run against SwiftShader everywhere, not against whatever

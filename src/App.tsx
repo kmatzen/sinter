@@ -30,7 +30,6 @@ import { LandingPage } from './components/landing/LandingPage';
 import { CookieConsent } from './components/ui/CookieConsent';
 import { useAuthStore } from './store/authStore';
 import { OPENROUTER_CALLBACK_PATH, completeOpenRouterSignIn } from './llm/openrouter';
-import { useChatStore } from './store/chatStore';
 import { LegalPage } from './components/legal/LegalPage';
 
 type Route =
@@ -101,7 +100,8 @@ function App() {
       // for the user's own OpenRouter key and stores it as the chat
       // credential. It does not touch the storage-provider session.
       completeOpenRouterSignIn()
-        .then(({ apiKey, returnTo }) => {
+        .then(async ({ apiKey, returnTo }) => {
+          const { useChatStore } = await import('./store/chatStore');
           useChatStore.getState().setApiConfig({ provider: 'openrouter', apiKey });
           window.history.replaceState({}, '', returnTo);
           setRoute({ kind: 'app' });

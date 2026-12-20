@@ -1,8 +1,9 @@
 import { sampleMeshField } from './meshField';
 import type { SDFNode, BBox, Vec3 } from './types';
 import { SDF_PARAM_EPSILON } from './types';
-import { computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
-import { evaluateSDF } from './evaluate';
+import { bendInfo, computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
+import { limitBendStep, sourceU, sourceV } from './bend';
+import { circularWindow } from './patternWindow';
 
 /**
  * Interval-arithmetic evaluation of the SDF tree.
@@ -113,13 +114,6 @@ function inverseTransform(node: Extract<SDFNode, { kind: 'transform' }>): (p: Ve
   };
 }
 
-function rotateAbout(axis: 'x' | 'y' | 'z', ang: number): (p: Vec3) => Vec3 {
-  const c = Math.cos(ang), s = Math.sin(ang);
-  if (axis === 'x') return (p) => [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c];
-  if (axis === 'z') return (p) => [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
-  return (p) => [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c];
-}
-
 // Converted SDF nodes are immutable. Pattern orientation therefore only needs
 // to be normalized/trig-expanded once, not once per interval cell (hundreds of
 // thousands of times during verified bounds and grid octree evaluation).
@@ -139,13 +133,15 @@ const circularRotationCache = new WeakMap<object, ((p: Vec3) => Vec3)[]>();
 function patternRotations(node: Extract<SDFNode, { kind: 'circularPattern' }>): ((p: Vec3) => Vec3)[] {
   const cached = circularRotationCache.get(node);
   if (cached) return cached;
-  const ax = node.axis;
-  const isX = Math.abs(ax[0]) > Math.abs(ax[1]) && Math.abs(ax[0]) > Math.abs(ax[2]);
-  const isZ = !isX && Math.abs(ax[2]) > Math.abs(ax[1]);
-  const which: 'x' | 'y' | 'z' = isX ? 'x' : isZ ? 'z' : 'y';
-  const sector = (2 * Math.PI) / node.count;
+  const { isX, isZ, rotations: table } = circularWindow(node);
   const rotations = new Array<(p: Vec3) => Vec3>(node.count);
-  for (let i = 0; i < node.count; i++) rotations[i] = rotateAbout(which, -i * sector);
+  // Always cover every instance. A point's search window can move within a cell.
+  for (let i = 0; i < node.count; i++) {
+    const c = table[2 * i], s = table[2 * i + 1];
+    rotations[i] = isX ? (p) => [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]
+      : isZ ? (p) => [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]]
+      : (p) => [p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c];
+  }
   circularRotationCache.set(node, rotations);
   return rotations;
 }
@@ -261,18 +257,36 @@ export function evaluateInterval(node: SDFNode, box: BBox): Interval {
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evaluateInterval(node.child, box);
-      const center: Vec3 = [
-        (box.min[0] + box.max[0]) / 2,
-        (box.min[1] + box.max[1]) / 2,
-        (box.min[2] + box.max[2]) / 2,
-      ];
-      const radius = Math.hypot(
-        (box.max[0] - box.min[0]) / 2,
-        (box.max[1] - box.min[1]) / 2,
-        (box.max[2] - box.min[2]) / 2,
-      );
-      const value = evaluateSDF(node, center);
-      return I(value - radius, value + radius);
+      const { axis, direction, frame, innerRadius, innerEdge, bounds, rigid } = bendInfo(node);
+      if (rigid) return evaluateInterval(rigid, box);
+      const coords = [x, y, z];
+      const u = addK(coords[axis], -node.origin);
+      const w = mulK(coords[direction], frame.sign);
+      // In the reflected plane, sourceV increases with w and decreases
+      // with |u|, including across the junction of the arc and each tail.
+      const absU = absI(u);
+      const v = I(sourceV(frame, absU.hi, w.lo), sourceV(frame, absU.lo, w.hi));
+      const s = addK(v, -innerEdge);
+      let floor = s;
+      for (let i = 0; i < 3; i++) {
+        floor = maxI(floor, maxI(addK(neg(coords[i]), bounds.min[i]), addK(coords[i], -bounds.max[i])));
+      }
+      if (s.lo >= innerRadius) return floor;
+
+      // sourceU is increasing in u. Its derivative in w has the sign of u.
+      // This also covers a cell crossing the discontinuity behind the center.
+      const mapped: BBox = { min: [...box.min], max: [...box.max] };
+      mapped.min[axis] = node.origin + sourceU(frame, u.lo, u.lo < 0 ? w.hi : w.lo);
+      mapped.max[axis] = node.origin + sourceU(frame, u.hi, u.hi < 0 ? w.lo : w.hi);
+      const radial = mulK(v, frame.sign);
+      mapped.min[direction] = radial.lo;
+      mapped.max[direction] = radial.hi;
+      const d = mulK(evaluateInterval(node.child, mapped), 1 / fieldScale(node));
+      // Before the center the step increases in d and decreases in s.
+      return maxI(floor, I(
+        limitBendStep(d.lo, Math.min(s.hi, innerRadius), innerRadius),
+        limitBendStep(d.hi, s.lo, innerRadius),
+      ));
     }
     case 'transform': {
       if (!isFinite(node.sx) || !isFinite(node.sy) || !isFinite(node.sz) ||

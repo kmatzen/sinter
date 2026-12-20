@@ -4,7 +4,7 @@ import { evaluateSDF } from '../src/worker/sdf/evaluate';
 import { computeBounds } from '../src/worker/sdf/bounds';
 import { bakeMeshField } from '../src/worker/sdf/meshField';
 import { buildHullPlanes } from '../src/worker/sdf/hull';
-import type { SDFNode, Vec3 } from '../src/worker/sdf/types';
+import type { BBox, SDFNode, Vec3 } from '../src/worker/sdf/types';
 
 /**
  * Differential test between the two evaluators.
@@ -128,7 +128,7 @@ const profilePart: SDFNode = {
   } },
 };
 
-const CASES: [string, SDFNode, boolean?][] = [
+const CASES: [name: string, tree: SDFNode, cold?: boolean, sampleBox?: BBox][] = [
   ['spatially grouped profiles', Array.from({ length: 8 }, (_, i): SDFNode => ({
     kind: 'transform', tx: (i * 3 % 8 - 3.5) * 5, ty: 0, tz: 0, rx: 0, ry: 0, rz: i * 15,
     sx: 1, sy: 1.25, sz: 1, child: { kind: 'extrude', depth: 4, profile: {
@@ -162,10 +162,58 @@ const CASES: [string, SDFNode, boolean?][] = [
     profile: { outer: [[0, 0], [0, -4], [3, -4], [3, 0]], holes: [] },
   }],
   ['round(ellipsoid)', { kind: 'round', radius: 6, child: { kind: 'ellipsoid', size: [60, 10, 20] } }],
+  ['round(union(box, draft))', {
+    kind: 'round', radius: 0.23, child: {
+      kind: 'union', k: 0,
+      a: { kind: 'box', size: [2, 2, 2] },
+      b: { kind: 'draft', child: { kind: 'sphere', radius: 1 }, angle: 5, axis: 'x', reference: 0 },
+    },
+  }],
+  ['round(draft) at the cap seam', {
+    kind: 'round', radius: 3,
+    child: { kind: 'draft', child: { kind: 'sphere', radius: 1 }, angle: 5, axis: 'x', reference: 0 },
+  }],
+  ['round(circularPattern(drafted cone))', {
+    kind: 'round', radius: 3.0012644455614654,
+    child: {
+      kind: 'circularPattern', axis: [1, 0, 0], count: 2,
+      child: {
+        kind: 'draft', axis: 'x', angle: 0.0000010000000000000002, reference: 0,
+        child: { kind: 'cone', radius: 1, height: 2 },
+      },
+    },
+  }],
   ['chamfer(box)', { kind: 'chamfer', distance: 4, child: { kind: 'box', size: [30, 20, 40] } }],
   ['draft(box)', { kind: 'draft', axis: 'y', angle: 12, reference: 0, child: { kind: 'box', size: [30, 20, 40] } }],
   ['twist(translated box)', { kind: 'twist', axis: 'y', angle: 120, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [12, 24, 8] }, tx: 8, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
   ['bend(translated box)', { kind: 'bend', axis: 'y', direction: 'x', angle: 70, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [8, 40, 10] }, tx: 3, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
+  ['offset on a rigid bend tail', {
+    kind: 'offset', distance: 1, child: {
+      kind: 'bend', axis: 'y', direction: 'x', angle: 60, origin: 30, extent: 10,
+      child: { kind: 'sphere', radius: 4 },
+    },
+  }],
+  ['offset near the bend center', {
+    kind: 'offset', distance: 1, child: {
+      kind: 'bend', axis: 'y', direction: 'x', angle: 120, origin: 0, extent: 10,
+      child: { kind: 'sphere', radius: 4 },
+    },
+  }, false, { min: [2.67, -1.55, 3.1], max: [5.87, 1.65, 5.1] }],
+  // The old endpoint switch crosses x ≈ -34.687 at y = 1, outside the
+  // sphere's computed bounds. Pixel (15, 15) samples the repro at (-35, 1, 0).
+  ['bend negative endpoint overlap', {
+    kind: 'bend', axis: 'y', direction: 'x', angle: -60, origin: 10, extent: 20,
+    child: { kind: 'sphere', radius: 1 },
+  }, false, { min: [-36.55, -0.55, -1], max: [-33.35, 2.65, 1] }],
+  // Beyond 90 degrees the overlap can cut through the solid itself. The
+  // lower tail carries this sphere across the switch near (-6.52, 19.06).
+  ['bend 120 degrees across the lower tail', {
+    kind: 'bend', axis: 'x', direction: 'y', angle: 120, origin: 10, extent: 20,
+    child: {
+      kind: 'transform', child: { kind: 'sphere', radius: 2 },
+      tx: -16.5, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
+    },
+  }, false, { min: [-10.5, 15, -2], max: [-2.5, 23, 2] }],
   ['hull(separated spheres)', (() => {
     const a: SDFNode = { kind: 'transform', child: { kind: 'sphere', radius: 4 }, tx: -9, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 };
     const b: SDFNode = { kind: 'transform', child: { kind: 'sphere', radius: 3 }, tx: 8, ty: 3, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 };
@@ -193,6 +241,28 @@ const CASES: [string, SDFNode, boolean?][] = [
       tx: 37.5, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
     },
   }],
+  ['linearPattern with diagonal anisotropic child', {
+    kind: 'linearPattern', axis: [1, 1, 0], count: 17, spacing: 10,
+    child: { kind: 'ellipsoid', size: [2, 20, 2] },
+  }],
+  ['circularPattern with anisotropic arms', {
+    // Between two arms, the opposite instance can have the smallest field.
+    kind: 'circularPattern', axis: [1, 0, 0], count: 9,
+    child: {
+      kind: 'transform', child: { kind: 'box', size: [2, 2, 2] },
+      tx: 0, ty: 16, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 10, sz: 1,
+    },
+  }],
+  ['circularPattern with pruned profile copies', {
+    kind: 'circularPattern', axis: [0, 0, 1], count: 10, child: profilePart,
+  }, true],
+  ['circularPattern with narrow search window', {
+    kind: 'circularPattern', axis: [0, 0, 1], count: 16,
+    child: {
+      kind: 'transform', child: { kind: 'box', size: [2, 2, 2] },
+      tx: 16, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
+    },
+  }],
   ['text with straight glyph outlines', TEXT_WITH_GLYPHS],
   ['text with curved glyph outlines', TEXT_WITH_CURVES],
   ['text without glyph data (the reachable case)', {
@@ -218,10 +288,10 @@ const RES = 32;
 const SLICES = [0.2, 0.5, 0.8];
 
 test.describe('CPU and GPU evaluators agree', () => {
-  for (const [name, tree, cold] of CASES) {
+  for (const [name, tree, cold, sampleBox] of CASES) {
     test(name, async ({ page }) => {
       await page.goto('/');
-      const bb = computeBounds(tree);
+      const bb = sampleBox ?? computeBounds(tree);
       const compiled = bakedShader(tree, cold);
       const src = FRAG(compiled.src);
 

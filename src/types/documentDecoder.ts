@@ -453,8 +453,12 @@ function decodeMeasurements(input: unknown, path: string): PinnedMeasurement[] {
           mirrorSigns[id] = signs;
         }
       }
+      if (anchor.bendLocal !== undefined && typeof anchor.bendLocal !== 'boolean') {
+        throw new DocumentDecodeError(`${anchorPath}.bendLocal must be a boolean`);
+      }
       return {
         nodeId: anchor.nodeId, normalized, fallback,
+        ...(anchor.bendLocal !== undefined ? { bendLocal: anchor.bendLocal } : {}),
         ...(pathIds ? { path: pathIds } : {}),
         ...(anchor.patternInstances !== undefined ? { patternInstances: decodeInstanceMap(anchor.patternInstances, 'patternInstances')! } : {}),
         ...(mirrorSigns ? { mirrorSigns } : {}),

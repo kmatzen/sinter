@@ -2,8 +2,8 @@ import { test, expect, type Page } from '@playwright/test';
 
 import { setupEditorGolden, pixels, settled } from './fixtures/editorGolden';
 
-// Run with the golden project's pinned Chromium and SwiftShader. Keep text
-// metrics independent of Google Fonts availability on the runner.
+// Run with the golden project's pinned Chromium and SwiftShader. Wait for the
+// bundled fonts so the screenshots use the same metrics as the editor.
 test.use({ viewport: { width: 1280, height: 820 }, reducedMotion: 'reduce' });
 test.beforeEach(async ({ page }) => setupEditorGolden(page));
 
@@ -109,6 +109,24 @@ test('inspect proposal sources and resolve a cloud conflict', async ({ page }) =
 
 test.describe('phone', () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true, deviceScaleFactor: 1 });
+  test('shortcut help keeps its close button in view on a short screen', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 664 });
+    await page.getByRole('button', { name: /keyboard shortcuts and accessibility help/i }).tap();
+    const dialog = page.getByRole('dialog', { name: 'Keyboard Shortcuts' });
+    const close = dialog.getByLabel('Close keyboard shortcuts');
+    await expect(close).toBeInViewport({ ratio: 1 });
+    const target = await close.boundingBox();
+    expect(Math.min(target!.width, target!.height)).toBeGreaterThanOrEqual(44);
+    await expect(dialog).toHaveScreenshot('phone-shortcuts.png', pixels);
+
+    await page.setViewportSize({ width: 844, height: 390 });
+    await dialog.getByText(/keyboard and screen-reader alternative/).scrollIntoViewIfNeeded();
+    await expect(close).toBeInViewport({ ratio: 1 });
+    await expect(dialog).toHaveScreenshot('phone-shortcuts-landscape.png', pixels);
+    await close.tap();
+    await expect(dialog).toBeHidden();
+  });
+
   test('tree drawer, palette and text sheet', async ({ page }) => {
     await page.getByLabel('Node tree', { exact: true }).tap();
     const drawer = page.getByRole('dialog');

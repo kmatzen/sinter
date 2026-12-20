@@ -97,6 +97,44 @@ describe('useEvaluator', () => {
     expect(preview!.bbMax[0]).toBeGreaterThan(70);
   });
 
+  it('refreshes bend limits when dragging a child transform', () => {
+    const move = translatedSphere(1);
+    const first: SDFNodeUI = {
+      id: 'bend-1', kind: 'bend', label: 'Bend', enabled: true,
+      params: { axis: 1, direction: 0, angle: 60, origin: 0, extent: 30 }, children: [move],
+    };
+    const next = { ...first, children: [{ ...move, params: { ...move.params, x: 9 } }] };
+    const current: SDFDisplayData = {
+      ...generateSDFFunction(toSDFNode(first)!), bbMin: [-10, -10, -10], bbMax: [10, 10, 10],
+    };
+    const preview = optimisticUniformDisplay(next, current, undefined, false, first);
+    const rebuilt = generateSDFFunction(toSDFNode(next)!);
+    expect(preview?.glsl).toEqual(current.glsl);
+    expect(preview?.paramValues).toEqual(rebuilt.paramValues);
+  });
+
+  it('keeps a child beyond the bend center out of both drag and selection previews', () => {
+    const move = translatedSphere(0);
+    move.params = { x: 0, y: 30, z: 0 };
+    move.children[0].params.radius = 1;
+    const first: SDFNodeUI = {
+      id: 'bend-1', kind: 'bend', label: 'Bend', enabled: true,
+      params: { axis: 1, direction: 0, angle: 170, origin: 0, extent: 20 }, children: [move],
+    };
+    const invalid = { ...first, children: [{ ...move, params: { ...move.params, x: 9 } }] };
+    const current = { ...display, ...generateSDFFunction(toSDFNode(first)!) };
+    expect(optimisticUniformDisplay(invalid, current, undefined, false, first)).toBeNull();
+    expect(optimisticUniformDisplay(invalid, current, ['move-1'], true)).toBeNull();
+
+    // Editing an ancestor while the previous invalid child is still pending
+    // must not sneak past validation via the transform-only fast path.
+    const outer = { ...translatedSphere(0), id: 'outer', children: [invalid] };
+    const valid = { ...outer, children: [first] };
+    const last = { ...display, ...generateSDFFunction(toSDFNode(valid)!, { hotSourceIds: ['outer'] }) };
+    const next = { ...outer, params: { ...outer.params, x: 1 } };
+    expect(optimisticUniformDisplay(next, last, ['outer'], false, outer)).toBeNull();
+  });
+
   it('patches transform-owned uniforms from compiler metadata', () => {
     const first = translatedSphere(1);
     const compiled = generateSDFFunction(toSDFNode(first)!, { hotSourceIds: ['move-1'] });

@@ -60,43 +60,24 @@ export function nodePath(
  * Compile `id`'s subtree, re-wrapped in the transforms of every ancestor, so
  * the bounds come out in world space rather than in the node's own frame.
  *
- * Only transform ancestors are replayed. A boolean or modifier above the node
- * can only ever *remove* material from it, so including them would report a
- * smaller box than the node occupies — and this box is drawn to say "here is
- * the thing you selected", which is a question about where it is, not about
- * what survives of it.
+ * Replay transforms and bends in order, without the siblings or Boolean
+ * operations that would change the extent of the selected operand.
  */
 function buildNodeWithAncestors(tree: SDFNodeUI, id: string): SDFNode | null {
   const node = findNode(tree, id);
   if (!node) return null;
-  const sdfNode = toSDFNode(node);
-  if (!sdfNode) return null;
-
   const ancestors = findAncestorPath(tree, id);
-  if (!ancestors) return sdfNode;
+  if (!ancestors) return null;
 
-  let result = sdfNode;
+  let result = node;
   for (let i = ancestors.length - 1; i >= 0; i--) {
     const a = ancestors[i];
-    if (a.kind === 'translate' || a.kind === 'rotate' || a.kind === 'scale') {
-      const p = a.params;
-      result = {
-        kind: 'transform',
-        child: result,
-        tx: a.kind === 'translate' ? p.x : 0,
-        ty: a.kind === 'translate' ? p.y : 0,
-        tz: a.kind === 'translate' ? p.z : 0,
-        rx: a.kind === 'rotate' ? p.x : 0,
-        ry: a.kind === 'rotate' ? p.y : 0,
-        rz: a.kind === 'rotate' ? p.z : 0,
-        sx: a.kind === 'scale' ? p.x : 1,
-        sy: a.kind === 'scale' ? p.y : 1,
-        sz: a.kind === 'scale' ? p.z : 1,
-      };
+    if (a.kind === 'translate' || a.kind === 'rotate' || a.kind === 'scale' || a.kind === 'bend') {
+      result = { ...a, enabled: true, children: [result] };
     }
   }
 
-  return result;
+  return toSDFNode(result);
 }
 
 /**

@@ -1,23 +1,41 @@
-import { useState, useEffect, useRef } from 'react';
-import { lazy, Suspense } from 'react';
-
-/**
- * The hero is a live three.js demo, and three.js is half the bundle. Loading it
- * on demand means the marketing copy — the thing a first-time visitor is
- * actually here to read — paints without waiting for a renderer.
- *
- * The placeholder reserves the demo's exact height so nothing below it moves
- * when the chunk lands. A hero that appears a beat late is fine; a page that
- * jumps under the reader's eyes is not.
- */
-const HeroDemo = lazy(() => import('./HeroDemo').then((m) => ({ default: m.HeroDemo })));
-
-function HeroPlaceholder() {
-  return <div className="w-full h-[280px] md:h-[320px]" aria-hidden="true" />;
-}
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ensureConsent } from '../../store/consent';
 import { LegalContent, legalTitle, type LegalDocument } from '../legal/LegalContent';
 import { useDialogFocus } from '../ui/useDialogFocus';
+
+const HeroDemo = lazy(() => import('./HeroDemo').then((m) => ({ default: m.HeroDemo })));
+
+// Native lazy loading can start several screens ahead on fast connections.
+// Reserve the media's size and mount it once when the reader approaches it.
+function WhenNear({ className, children }: { className: string; children: ReactNode }) {
+  const container = useRef<HTMLDivElement>(null);
+  const [near, setNear] = useState(() => typeof IntersectionObserver === 'undefined');
+
+  useEffect(() => {
+    if (near || !container.current) return;
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) setNear(true);
+    }, { rootMargin: '160px' });
+    observer.observe(container.current);
+    return () => observer.disconnect();
+  }, [near]);
+
+  return <div ref={container} className={className}>{near && children}</div>;
+}
+
+// Give the hero image a chance to paint before requesting Three.js. An
+// unavailable image must still let the interactive demo start.
+function DeferredDemo() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => setReady(true));
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+
+  return ready ? <Suspense fallback={null}><HeroDemo /></Suspense> : null;
+}
 
 export function LandingPage({ onLaunch }: { onLaunch: () => void }) {
   const handleLaunch = async () => {
@@ -31,6 +49,7 @@ export function LandingPage({ onLaunch }: { onLaunch: () => void }) {
     if (!granted) return;
     window.location.href = '/app';
   };
+  const [heroSettled, setHeroSettled] = useState(false);
   const [showTOS, setShowTOS] = useState(false);
   const [showPrivacy, setShowPrivacy] = useState(false);
 
@@ -67,12 +86,14 @@ export function LandingPage({ onLaunch }: { onLaunch: () => void }) {
       {/* Hero background */}
       <div className="absolute inset-0 overflow-hidden pointer-events-none">
         <picture>
+          <source type="image/webp" media="(max-width: 767px)" srcSet="/hero-bg-768.webp" />
           <source
             type="image/webp"
             srcSet="/hero-bg-768.webp 768w, /hero-bg-1536.webp 1536w"
             sizes="100vw"
           />
           <img src="/hero-bg.png" alt="" width="1536" height="1024" decoding="async" fetchPriority="high"
+               onLoad={() => setHeroSettled(true)} onError={() => setHeroSettled(true)}
                className="w-full h-auto absolute top-0 left-0 opacity-20"
                style={{ minWidth: '100%', objectFit: 'cover', objectPosition: 'center top', maskImage: 'linear-gradient(to bottom, black 20%, transparent 70%)' }} />
         </picture>
@@ -122,9 +143,9 @@ export function LandingPage({ onLaunch }: { onLaunch: () => void }) {
       <section className="relative z-10 max-w-5xl mx-auto px-6 pb-16">
         <div className="flex flex-col md:flex-row items-center gap-8 rounded-xl p-8"
              style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-subtle)' }}>
-          <div className="w-full md:w-1/2 shrink-0">
-            <Suspense fallback={<HeroPlaceholder />}><HeroDemo /></Suspense>
-          </div>
+          <WhenNear className="w-full md:w-1/2 shrink-0 h-[280px] md:h-[320px]">
+            {heroSettled && <DeferredDemo />}
+          </WhenNear>
           <div className="w-full md:w-1/2 space-y-4">
             <p className="font-mono text-[11px] tracking-[0.2em] uppercase" style={{ color: 'var(--accent)' }}>
               Signed Distance Fields
@@ -165,13 +186,13 @@ export function LandingPage({ onLaunch }: { onLaunch: () => void }) {
                  onMouseEnter={(e) => e.currentTarget.style.borderColor = 'var(--border-default)'}
                  onMouseLeave={(e) => e.currentTarget.style.borderColor = 'var(--border-subtle)'}>
               {f.image && (
-                <div className="w-full aspect-square overflow-hidden">
+                <WhenNear className="w-full aspect-square overflow-hidden">
                   <picture>
                     <source type="image/webp" srcSet={f.webp} />
                     <img src={f.image} alt={f.title} width="400" height="400" loading="lazy" decoding="async"
                          className="w-full h-full object-cover opacity-80 group-hover:opacity-100 transition-opacity" />
                   </picture>
-                </div>
+                </WhenNear>
               )}
               <div className="p-5">
                 <h3 className="font-semibold mb-2 text-sm" style={{ color: 'var(--text-primary)' }}>{f.title}</h3>
