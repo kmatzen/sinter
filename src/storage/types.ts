@@ -64,7 +64,7 @@ export interface StorageProvider {
   create(token: string, name: string, body: ProjectFileBody): Promise<{ externalId: string; revision: string }>;
   update(token: string, externalId: string, body: ProjectFileBody, expectedRevision: string): Promise<{ revision: string }>;
   rename(token: string, externalId: string, name: string, expectedRevision: string): Promise<{ revision: string }>;
-  delete(token: string, externalId: string): Promise<void>;
+  delete(token: string, externalId: string, expectedRevision?: string): Promise<void>;
   /** Toggle public read access. Gists are always URL-accessible so this is a no-op there. */
   setPublic(token: string, externalId: string, isPublic: boolean): Promise<void>;
   isPublic(token: string, externalId: string): Promise<boolean>;

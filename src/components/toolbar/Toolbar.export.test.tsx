@@ -318,8 +318,9 @@ describe('Toolbar save status', () => {
     useModelerStore.setState({ tree: BOX, evaluatedTree: BOX, sdfDisplay: DISPLAY as any, evaluating: false });
     useProjectStore.setState({ projectId: 'cloud-id', provider: 'google', saving: false, lastSavedHash: '', save });
     render(<><Toolbar /><AppModals /></>);
-    fireEvent.click(screen.getByTitle('Save to cloud'));
-    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('Saved to cloud'));
+    fireEvent.click(screen.getByTitle('Save to Google Drive'));
+    const toast = await screen.findByText('Saved to Google Drive');
+    expect(toast.closest('[role="status"]')).toHaveAttribute('aria-live', 'polite');
     expect(save).toHaveBeenCalledTimes(1);
   });
 });

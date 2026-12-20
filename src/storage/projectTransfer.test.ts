@@ -11,7 +11,7 @@ function memory(initial: string | null = null): LocalProjectDestination {
   };
 }
 
-const legacyBody = { tree: { kind: 'sphere', params: { radius: 5 }, children: [] } };
+const legacyBody = { revision: 'r1', tree: { kind: 'sphere', params: { radius: 5 }, children: [] } };
 
 const options = (destination: LocalProjectDestination, overrides = {}) => ({
   destination, projectName: 'Cloud B',
@@ -66,7 +66,15 @@ describe('moveCloudProjectToLocal', () => {
     const storage = memory();
     const args = options(storage);
     await expect(moveCloudProjectToLocal(args)).resolves.toEqual({ status: 'moved' });
-    expect(args.deleteSource).toHaveBeenCalledOnce();
+    expect(args.deleteSource).toHaveBeenCalledWith('r1');
+  });
+
+  it('keeps both copies when the provider cannot identify the copied revision', async () => {
+    const storage = memory();
+    const args = options(storage, { readSource: vi.fn(async () => ({ ...legacyBody, revision: '' })) });
+    expect((await moveCloudProjectToLocal(args)).status).toBe('copied');
+    expect(args.deleteSource).not.toHaveBeenCalled();
+    expect(await storage.read()).toContain('sphere');
   });
 
   it('preserves the complete validated document envelope', async () => {

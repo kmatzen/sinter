@@ -11,8 +11,8 @@ import { clearProviderCaches } from '../storage';
 
 const AUTH_KEY = 'sinter_auth';
 
-/** The in-flight refresh, shared by all concurrent getAccessToken callers. */
-let refreshInFlight: Promise<string> | null = null;
+/** Only callers using the same credentials may join a refresh. */
+let refreshInFlight: { source: PersistedAuth; promise: Promise<string> } | null = null;
 
 export interface AuthUser {
   id: string;
@@ -23,6 +23,8 @@ export interface AuthUser {
 }
 
 interface PersistedAuth {
+  /** Distinguishes repeat sign-ins even if the provider reuses credentials. */
+  sessionId?: string;
   provider: ProviderName;
   accessToken: string;
   refreshToken: string | null;
@@ -50,6 +52,9 @@ function readPersisted(): PersistedAuth | null {
     const value: unknown = JSON.parse(raw);
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid auth envelope');
     const auth = value as Record<string, unknown>;
+    if (auth.sessionId !== undefined && (typeof auth.sessionId !== 'string' || !auth.sessionId || auth.sessionId.length > 128)) {
+      throw new Error('invalid session id');
+    }
     if (auth.provider !== 'google' && auth.provider !== 'github') throw new Error('invalid auth provider');
     if (typeof auth.accessToken !== 'string' || !auth.accessToken.trim() || auth.accessToken.length > 64 * 1024) {
       throw new Error('invalid access token');
@@ -86,7 +91,19 @@ function writePersisted(auth: PersistedAuth | null) {
   else localStorage.removeItem(AUTH_KEY);
 }
 
-export const useAuthStore = create<AuthState>((set) => ({
+function ownsSession(user: AuthUser | null, auth: PersistedAuth) {
+  return user?.provider === auth.provider && user.id === auth.user.id;
+}
+
+function sameCredentials(source: PersistedAuth, current: PersistedAuth) {
+  // Older records lack sessionId. Comparing the token snapshot also detects
+  // a competing refresh in another tab within a single sign-in.
+  return ownsSession(source.user, current) && source.sessionId === current.sessionId &&
+    source.refreshToken === current.refreshToken && source.accessToken === current.accessToken &&
+    source.expiresAt === current.expiresAt;
+}
+
+export const useAuthStore = create<AuthState>((set, get) => ({
   user: null,
   loading: true,
   checked: false,
@@ -110,6 +127,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     const profile = await fetchUserProfile(result.provider, result.accessToken);
     const user: AuthUser = { ...profile, provider: result.provider };
     writePersisted({
+      sessionId: crypto.randomUUID(),
       provider: result.provider,
       accessToken: result.accessToken,
       refreshToken: result.refreshToken,
@@ -127,8 +145,12 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   getAccessToken: async () => {
+    if (!get().checked && !get().user) await get().checkAuth();
     const persisted = readPersisted();
     if (!persisted) throw new Error('Not signed in');
+    if (!ownsSession(get().user, persisted)) {
+      throw new Error('Cloud account changed in another tab. Reload to continue.');
+    }
 
     // Refresh Google tokens that are within 60s of expiry.
     const needsRefresh =
@@ -144,43 +166,45 @@ export const useAuthStore = create<AuthState>((set) => ({
       throw new Error('Session expired — please sign in again');
     }
 
-    // Single-flight. There are nine independent getAccessToken call sites and
-    // they can overlap freely (autosave firing while the user clicks Share).
-    // Without this, each one issues its own refresh and each writes the shared
-    // localStorage record based on a snapshot taken before its await — so one
-    // caller's failure clobbers a session another caller just established.
-    // See specs/TokenRefresh.tla.
-    if (refreshInFlight) return refreshInFlight;
-
+    // See specs/TokenRefresh.tla. Recheck the owner and credential snapshot
+    // before either writing or revoking a session across an async boundary.
+    if (refreshInFlight && sameCredentials(refreshInFlight.source, persisted)) return refreshInFlight.promise;
     const refreshToken = persisted.refreshToken;
-    refreshInFlight = (async () => {
+    const promise = (async () => {
       try {
         const refreshed = await refreshGoogleToken(refreshToken);
-        // Re-read rather than spreading the pre-await snapshot: the record may
-        // have been replaced (second tab finished a sign-in) or removed
-        // (logout) while this refresh was in flight, and neither should be
-        // resurrected.
         const current = readPersisted();
         if (!current) throw new Error('Signed out during refresh');
+        if (!sameCredentials(persisted, current) || !ownsSession(get().user, current)) {
+          throw new Error('Cloud session changed during refresh. Try again.');
+        }
         writePersisted({ ...current, accessToken: refreshed.accessToken, expiresAt: refreshed.expiresAt });
         return refreshed.accessToken;
       } catch (err) {
-        // Only a dead grant clears the session. A network blip or 5xx fails
-        // this call but leaves the user signed in.
         if (err instanceof RefreshError && err.definitive) {
-          writePersisted(null);
-          set({ user: null });
+          const current = readPersisted();
+          if (current && sameCredentials(persisted, current) && ownsSession(get().user, current)) {
+            writePersisted(null);
+            set({ user: null });
+          }
         }
         throw err;
-      } finally {
-        refreshInFlight = null;
       }
     })();
-
-    return refreshInFlight;
+    refreshInFlight = { source: persisted, promise };
+    try {
+      return await promise;
+    } finally {
+      if (refreshInFlight?.promise === promise) refreshInFlight = null;
+    }
   },
 }));
 
 export function getCurrentProvider(): ProviderName | null {
   return readPersisted()?.provider ?? null;
+}
+
+/** Read the same persisted identity as getAccessToken, including cross-tab sign-ins. */
+export function getCurrentAccountId(): string | null {
+  return readPersisted()?.user.id ?? null;
 }

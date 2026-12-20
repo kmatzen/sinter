@@ -31,12 +31,20 @@ export function ImportProject({ onDone }: Props) {
 
       setImporting(true);
       const importResults: typeof results = [];
-      const accessToken = await useAuthStore.getState().getAccessToken();
+      let accessToken: string;
+      try {
+        accessToken = await useAuthStore.getState().getAccessToken();
+      } catch (error) {
+        setImporting(false);
+        setResults([{ name: 'Import failed', ok: false, error: error instanceof Error ? error.message : 'Please sign in again.' }]);
+        return;
+      }
       const storage = getStorageProvider(provider);
 
       for (const file of Array.from(files)) {
-        let name = file.name.replace('.json', '');
+        let name = file.name.replace(/(?:\.sinter)?\.json$/i, '');
         try {
+          if (file.size > MAX_PROJECT_JSON_CHARS) throw new Error('Project file exceeds the supported document size');
           const text = await file.text();
           if (text.length > MAX_PROJECT_JSON_CHARS) throw new Error('Project file exceeds the supported document size');
           const data = decodeProjectDocument(JSON.parse(text), name);

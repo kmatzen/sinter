@@ -89,6 +89,11 @@ test.describe('OpenRouter sign-on without a Sinter account', () => {
   test('still offers sign-in alongside settings', async ({ page }) => {
     await enterAnonymously(page);
     await expect(page.locator('[title="Settings"]').first()).toBeVisible();
-    await expect(page.locator('a:has-text("Sign In")').first()).toBeVisible();
+    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Projects', exact: true });
+    await expect(dialog.getByRole('button', { name: 'Sign in with Google Drive' })).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Sign in with GitHub' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('button', { name: 'Sign In', exact: true })).toBeFocused();
   });
 });

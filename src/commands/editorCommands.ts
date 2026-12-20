@@ -1,6 +1,8 @@
 import { getEngineRef } from '../engine/engineRef';
 import { useModelerStore } from '../store/modelerStore';
-import { useProjectStore } from '../store/projectStore';
+import { downloadDocument, openProjectFile, saveFile, useProjectStore } from '../store/projectStore';
+import { useAuthStore } from '../store/authStore';
+import { useModalStore } from '../store/modalStore';
 import { useTreeUiStore } from '../store/treeUiStore';
 import { useViewportStore } from '../store/viewportStore';
 import { isTreeExportable, NODE_KINDS, NODE_LABELS } from '../types/operations';
@@ -52,7 +54,11 @@ const wrappers = [...NODE_KINDS.booleans, ...NODE_KINDS.modifiers, ...NODE_KINDS
 export const editorCommands: EditorCommand[] = [
   { id: 'project.new', title: 'New project', category: 'Project', aliases: ['clear document'], run: () => toolbar('new') },
   { id: 'project.open', title: 'Open projects', category: 'Project', aliases: ['files'], run: () => toolbar('open') },
-  { id: 'project.import-project', title: 'Import project file', category: 'Project', aliases: ['open json', 'upload project'], run: () => toolbar('import-project') },
+  { id: 'project.open-file', title: 'Open project file', category: 'Project', aliases: ['open json', 'import file'], unavailableReason: draftReason,
+    run: () => openProjectFile(() => {}).catch(error => useModalStore.getState().showToast(error instanceof Error ? error.message : 'Could not open file')) },
+  { id: 'project.save-file', title: 'Save project file as…', category: 'Project', aliases: ['folder', 'local disk'], unavailableReason: draftReason, run: () => saveFile() },
+  { id: 'project.download', title: 'Download project file', category: 'Project', aliases: ['export json', 'backup'], unavailableReason: draftReason, run: downloadDocument },
+  { id: 'project.import-project', title: 'Import project files to cloud', category: 'Project', aliases: ['upload project'], unavailableReason: () => useAuthStore.getState().user ? null : 'Sign in to cloud storage first', run: () => toolbar('import-project') },
   { id: 'project.import-mesh', title: 'Import STL mesh', category: 'Project', aliases: ['upload mesh'], run: () => toolbar('import-mesh') },
   { id: 'project.save', title: 'Save project', category: 'Project', aliases: ['cloud', 'local copy'], unavailableReason: draftReason, shortcut: 'Mod+S', shortcutDescription: 'Save project', run: () => { void useProjectStore.getState().save(); } },
   { id: 'project.export-stl', title: 'Export STL', category: 'Project', unavailableReason: exportReason, run: () => toolbar('export-stl') },

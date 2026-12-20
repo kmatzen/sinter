@@ -65,9 +65,13 @@ See [NodeBox-style solids, vector text and agent tools](docs/nodebox.md) for an 
 - Also supports Anthropic Claude and OpenAI GPT directly (bring your own API key)
 
 ### Storage
-- **Google Drive** — sign in with Google to save/load projects
-- **GitHub Gists** — sign in with GitHub to save/load projects
-- Read-only share links for published projects
+
+Open **Projects** to choose where your work lives. Sinter needs no project database or storage subscription.
+
+- **Files** work without an account. Use **Save file as…** in a supported browser to choose a file on your computer or in a folder synced by iCloud Drive, OneDrive, Dropbox or another service. Ctrl/Cmd+S updates that file while the tab is open. Reopen it after a reload to grant file access again. If the file changes externally, reopen it or save a separate copy.
+- **Download** saves a portable, editable `.sinter.json` copy in any browser. Use **Open file** to continue. Downloads leave the current save destination alone. Project files include model data and saved versions, with no account credentials or sync settings.
+- **This browser** keeps an autosaved draft after you allow local storage. Guests can also use Ctrl/Cmd+S to keep a separate local copy when no file is linked. Clearing site data removes both. Keep important work in a file or your own cloud account.
+- **Google Drive and GitHub Gists** store projects directly in your account. Sign in, then choose **Save to Google Drive** or **Save to GitHub Gists** to start syncing. Browser backups keep edits made offline. On reopening, Sinter checks the original account and cloud revision before resuming sync. If the cloud copy changed, choose which version to keep or save a copy. Anyone with a Gist link can read it. Drive sharing is opt-in.
 
 ### Keyboard Shortcuts
 | Key | Action |
@@ -109,7 +113,7 @@ Without OAuth configured, the app still works fully for local modeling and AI ch
 - **3D Viewport**: Three.js (pure, no R3F)
 - **Geometry**: Custom SDF engine with GPU ray marching and marching cubes export
 - **Hosting**: Cloudflare Pages (static) + Pages Functions (OAuth token exchange)
-- **Storage**: User's own Google Drive or GitHub Gists, accessed directly from the browser
+- **Storage** — IndexedDB for local drafts, editable project files and direct access to the user’s Google Drive or GitHub Gists
 - **State**: Zustand
 - **Font**: Outfit + JetBrains Mono
 - **Tests**: Vitest (unit) + Playwright (E2E)

@@ -165,6 +165,19 @@ describe('getAccessToken single-flight refresh', () => {
 });
 
 describe('persisted authentication decoding', () => {
+  it('reads the current token owner after another tab changes accounts on the same provider', async () => {
+    const { getCurrentAccountId } = await import('./authStore');
+    await useAuthStore.getState().checkAuth();
+    expect(getCurrentAccountId()).toBe('u1');
+    const replacement = expiringAuth('different-user-token');
+    replacement.user.id = 'u2';
+    localStorage.setItem(AUTH_KEY, JSON.stringify(replacement));
+    expect(useAuthStore.getState().user?.id).toBe('u1');
+    expect(getCurrentAccountId()).toBe('u2');
+    localStorage.removeItem(AUTH_KEY);
+    expect(getCurrentAccountId()).toBeNull();
+  });
+
   it.each([
     ['unknown provider', { ...expiringAuth(), provider: 'dropbox', user: { ...expiringAuth().user, provider: 'dropbox' } }],
     ['missing access token', { ...expiringAuth(), accessToken: undefined }],
@@ -197,5 +210,85 @@ describe('persisted authentication decoding', () => {
     await useAuthStore.getState().checkAuth();
     expect(useAuthStore.getState().user?.provider).toBe(provider);
     expect(getCurrentProvider()).toBe(provider);
+  });
+});
+
+describe('account-bound access tokens', () => {
+  it.each([
+    ['same provider', 'google', 'u2'],
+    ['different provider with the same user id', 'github', 'u1'],
+  ])('rejects a token belonging to another account (%s)', async (_label, provider, id) => {
+    await useAuthStore.getState().checkAuth();
+    const replacement = { ...expiringAuth('replacement'), provider, expiresAt: Date.now() + 3_600_000 };
+    replacement.user = { ...replacement.user, provider, id };
+    localStorage.setItem(AUTH_KEY, JSON.stringify(replacement));
+
+    await expect(useAuthStore.getState().getAccessToken()).rejects.toThrow(/account changed/i);
+    expect(refreshGoogleToken).not.toHaveBeenCalled();
+    expect(readStored()).toEqual(replacement);
+    expect(useAuthStore.getState().user?.id).toBe('u1');
+  });
+
+  it('does not adopt another tab’s login after checking a guest session', async () => {
+    localStorage.removeItem(AUTH_KEY);
+    await useAuthStore.getState().checkAuth();
+    localStorage.setItem(AUTH_KEY, JSON.stringify(expiringAuth()));
+    await expect(useAuthStore.getState().getAccessToken()).rejects.toThrow(/account changed/i);
+    expect(refreshGoogleToken).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'revoked'])('ignores a stale refresh after signing in to the same account again (%s)', async outcome => {
+    const auth = useAuthStore.getState();
+    await auth.checkAuth();
+    const existing = readStored();
+    const oauth = await import('../auth/oauth');
+    vi.mocked(oauth.completeSignIn).mockResolvedValue(existing);
+    vi.mocked(oauth.fetchUserProfile).mockResolvedValue(existing.user);
+    refreshGoogleToken.mockImplementationOnce(async () => {
+      await auth.completeOAuthCallback();
+      if (outcome === 'revoked') throw new RefreshError('invalid_grant', true);
+      return { accessToken: 'stale', expiresAt: Date.now() + 3_600_000 };
+    });
+
+    await expect(auth.getAccessToken()).rejects.toThrow(outcome === 'revoked' ? /invalid_grant/ : /session changed/i);
+    expect(readStored()).toEqual({ ...existing, sessionId: expect.any(String) });
+    expect(useAuthStore.getState().user?.id).toBe(existing.user.id);
+  });
+
+  it('does not overwrite another tab’s successful refresh of the same credentials', async () => {
+    const replacement = { ...readStored(), accessToken: 'refreshed-elsewhere' };
+    refreshGoogleToken.mockImplementationOnce(async () => {
+      localStorage.setItem(AUTH_KEY, JSON.stringify(replacement));
+      return { accessToken: 'late-refresh', expiresAt: Date.now() + 3_600_000 };
+    });
+    await expect(useAuthStore.getState().getAccessToken()).rejects.toThrow(/session changed/i);
+    expect(readStored()).toEqual(replacement);
+  });
+
+  it('isolates concurrent account refreshes and preserves the new in-flight request', async () => {
+    const auth = useAuthStore.getState();
+    await auth.checkAuth();
+    let rejectOld!: (reason: Error) => void;
+    let finishNew!: (value: { accessToken: string; expiresAt: number }) => void;
+    refreshGoogleToken
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+    const oldRequest = auth.getAccessToken();
+    const replacement = expiringAuth('second-token');
+    replacement.user.id = 'u2';
+    localStorage.setItem(AUTH_KEY, JSON.stringify(replacement));
+    await auth.checkAuth();
+    const newRequest = auth.getAccessToken();
+    expect(refreshGoogleToken).toHaveBeenCalledTimes(2);
+
+    rejectOld(new RefreshError('invalid_grant', true));
+    await expect(oldRequest).rejects.toThrow('invalid_grant');
+    expect(readStored()).toEqual(replacement);
+    expect(useAuthStore.getState().user?.id).toBe('u2');
+
+    const joined = auth.getAccessToken();
+    expect(refreshGoogleToken).toHaveBeenCalledTimes(2);
+    finishNew({ accessToken: 'refreshed-second', expiresAt: Date.now() + 3_600_000 });
+    await expect(Promise.all([newRequest, joined])).resolves.toEqual(['refreshed-second', 'refreshed-second']);
   });
 });

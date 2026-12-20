@@ -47,14 +47,20 @@ function selectProjectFile(files: Record<string, GistFile> | undefined): { filen
   return { filename, file };
 }
 
-async function getGistProject(token: string | null, externalId: string): Promise<{ filename: string; file: GistFile; revision: string }> {
+async function getGistProject(token: string | null, externalId: string): Promise<{ filename: string; file: GistFile; revision: string; canMove: boolean }> {
   const headers = token
     ? authHeaders(token)
     : { Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
   const res = await fetch(`${API}/gists/${externalId}`, { headers });
   if (!res.ok) throw new Error(`GitHub API error (${res.status}): ${await res.text()}`);
   const data = await res.json();
-  return { ...selectProjectFile(data.files), revision: res.headers.get('etag') ?? data.updated_at ?? '' };
+  const etag = res.headers.get('etag');
+  return {
+    ...selectProjectFile(data.files), revision: etag ?? data.updated_at ?? '',
+    // A timestamp is not an HTTP precondition. Also avoid deleting unrelated
+    // files when moving just the Sinter project out of a multi-file gist.
+    canMove: !!etag && !etag.startsWith('W/') && Object.keys(data.files).length === 1,
+  };
 }
 
 export const githubStorage: StorageProvider = {
@@ -141,11 +147,16 @@ export const githubStorage: StorageProvider = {
     return { revision: res.headers.get('etag') ?? (await res.json()).updated_at ?? expectedRevision };
   },
 
-  async delete(token, externalId) {
+  async delete(token, externalId, expectedRevision) {
+    if (expectedRevision) {
+      const current = await getGistProject(token, externalId);
+      if (!current.canMove || current.revision !== expectedRevision) throw new StorageConflictError();
+    }
     const res = await fetch(`${API}/gists/${externalId}`, {
       method: 'DELETE',
-      headers: authHeaders(token),
+      headers: { ...authHeaders(token), ...(expectedRevision ? { 'If-Match': expectedRevision } : {}) },
     });
+    if (res.status === 409 || res.status === 412) throw new StorageConflictError();
     if (!res.ok && res.status !== 404) {
       throw new Error(`GitHub delete failed (${res.status}): ${await res.text()}`);
     }
