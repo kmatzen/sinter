@@ -63,7 +63,8 @@ test('the short-screen menu traps focus and can launch a 3MF export by keyboard'
   await page.setViewportSize({ width: 320, height: 568 });
   const trigger = page.getByRole('button', { name: 'More actions' });
   await trigger.press('Enter');
-  const menu = page.getByRole('dialog', { name: 'More actions' });
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true');
+  const menu = page.getByRole('dialog', { name: 'Project and export actions' });
   await expect(menu.getByRole('button', { name: 'New Project' })).toBeFocused();
   await page.keyboard.press('Shift+Tab');
   await expect(menu.getByRole('button', { name: 'Sign In' })).toBeFocused();
@@ -71,6 +72,7 @@ test('the short-screen menu traps focus and can launch a 3MF export by keyboard'
   await expect(menu.getByRole('button', { name: 'Settings' })).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false');
   await trigger.press('Enter');
   const exportAction = menu.getByRole('button', { name: 'Export 3MF' });
   await expect(exportAction).toBeEnabled();

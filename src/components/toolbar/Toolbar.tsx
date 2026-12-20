@@ -441,10 +441,10 @@ export function Toolbar({ onMobileTree, onMobileProps }: { onMobileTree?: () => 
 
       {/* Mobile-only: overflow menu */}
       <div className="lg:hidden relative" ref={overflowRef}>
-        <IconBtn icon={<MoreHorizontal size={14} />} title="More actions" onClick={() => setShowOverflow(!showOverflow)} />
+        <IconBtn icon={<MoreHorizontal size={14} />} title="More actions" expanded={showOverflow} onClick={() => setShowOverflow(!showOverflow)} />
         {showOverflow && (
           <div className="absolute top-10 right-0 rounded-lg py-1 z-50 w-48 shadow-lg overflow-y-auto overscroll-contain"
-               ref={overflowMenu} role="dialog" aria-label="More actions"
+               ref={overflowMenu} role="dialog" aria-label="Project and export actions"
                style={{ background: 'var(--bg-panel)', border: '1px solid var(--border-default)',
                  maxHeight: 'calc(100dvh - 3.25rem - env(safe-area-inset-bottom, 0px))' }}>
             <OverflowItem label="New Project" onClick={() => { requestDocumentReplacement(createProject); setShowOverflow(false); }} />
@@ -771,13 +771,15 @@ function ConfigurationsDialog({ exporting, onBatchExport, onClose }: { exporting
   );
 }
 
-function IconBtn({ icon, label, title, onClick, disabled }: { icon: React.ReactNode; label?: string; title: string; onClick: () => void; disabled?: boolean }) {
+function IconBtn({ icon, label, title, onClick, disabled, expanded }: { icon: React.ReactNode; label?: string; title: string; onClick: () => void; disabled?: boolean; expanded?: boolean }) {
   return (
     <button
       onClick={onClick}
       disabled={disabled}
       title={title}
       aria-label={title}
+      aria-expanded={expanded}
+      aria-haspopup={expanded === undefined ? undefined : 'dialog'}
       className="px-2 py-1 rounded disabled:opacity-30 disabled:cursor-not-allowed font-medium flex items-center justify-center gap-1.5 tap"
       style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)' }}
       onMouseEnter={(e) => { if (!disabled) e.currentTarget.style.borderColor = 'var(--border-default)'; }}
