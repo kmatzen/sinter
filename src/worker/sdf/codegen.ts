@@ -387,14 +387,24 @@ function emitGlyphHelper(
   // glyph edge at every SDF call site can stall browser shader compilation.
   if (segs.length > 4) {
     const edges = segs.map(s => `vec4(${g(s.x0)}, ${g(s.y0)}, ${g(s.x1)}, ${g(s.y1)})`);
-    // GLSL ES 1.00 supports local arrays but not array constructors.
+    // Constant arrays are faster on WebGL 2. GLSL ES 1.00 needs element
+    // assignments instead and has no non-square matrix type.
+    body.push('#if __VERSION__ >= 300');
+    body.push(`const vec4 lines[${edges.length}] = vec4[](${edges.join(',')});`);
+    body.push('#else');
     body.push(`vec4 lines[${edges.length}];`);
     edges.forEach((edge, i) => body.push(`lines[${i}] = ${edge};`));
+    body.push('#endif');
     body.push(`for (int i = 0; i < ${edges.length}; ++i) glyph_accLine(q, lines[i].xy, lines[i].zw, minD, w);`);
   } else for (const s of segs) {
     body.push(`glyph_accLine(q, vec2(${g(s.x0)}, ${g(s.y0)}), vec2(${g(s.x1)}, ${g(s.y1)}), minD, w);`);
   }
   if (bezs.length > 1) {
+    body.push('#if __VERSION__ >= 300');
+    const curves = bezs.map(b => `mat3x2(${[b.x0,b.y0,b.x1,b.y1,b.x2,b.y2].map(g).join(',')})`);
+    body.push(`const mat3x2 curves[${curves.length}] = mat3x2[](${curves.join(',')});`);
+    body.push(`for (int i = 0; i < ${curves.length}; ++i) glyph_accBez(q, curves[i][0], curves[i][1], curves[i][2], minD, w);`);
+    body.push('#else');
     body.push(`vec2 curves[${3 * bezs.length}];`);
     bezs.forEach((b, i) => {
       body.push(`curves[${3*i}] = vec2(${g(b.x0)}, ${g(b.y0)});`);
@@ -402,6 +412,7 @@ function emitGlyphHelper(
       body.push(`curves[${3*i+2}] = vec2(${g(b.x2)}, ${g(b.y2)});`);
     });
     body.push(`for (int i = 0; i < ${bezs.length}; ++i) glyph_accBez(q, curves[3*i], curves[3*i+1], curves[3*i+2], minD, w);`);
+    body.push('#endif');
   } else for (const b of bezs) {
     body.push(
       `glyph_accBez(q, vec2(${g(b.x0)}, ${g(b.y0)}), vec2(${g(b.x1)}, ${g(b.y1)}), vec2(${g(b.x2)}, ${g(b.y2)}), minD, w);`,
