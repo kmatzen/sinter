@@ -236,8 +236,6 @@ export class GizmoController {
   private controls: any;
   private ancestorGroup: THREE.Group;
   private transformObj: THREE.Object3D;
-  private suppressSync = false;
-  private wrapping = false;
   private unsubs: (() => void)[] = [];
   private shiftHeld = false;
   private lastGizmoMode = 'none';
@@ -300,6 +298,8 @@ export class GizmoController {
       }
     });
 
+    // Rendering is demand-driven. Hover changes must repaint even at rest.
+    this.controls.addEventListener('change', engine.invalidate);
     this.controls.addEventListener('objectChange', () => this.handleObjectChange());
 
     // Keyboard
@@ -342,10 +342,13 @@ export class GizmoController {
         state.isolatedNodeId !== previous.isolatedNodeId
       ) this.syncFromStore();
     }));
+    this.syncFromStore();
   }
 
   private syncFromStore() {
-    if (this.suppressSync || useViewportStore.getState().dragging) return;
+    // The drag flag covers every intermediate store write. Deferring sync
+    // until another frame can swallow the release or a quick new selection.
+    if (useViewportStore.getState().dragging) return;
 
     const tree = useModelerStore.getState().tree;
     const selectedId = useModelerStore.getState().selectedNodeId;
@@ -440,15 +443,17 @@ export class GizmoController {
         } else viewport.setSnapIndicator(null);
       } else viewport.setSnapIndicator(null);
       const delta = this.transformObj.matrixWorld.clone().multiply(this.groupDrag.startMatrix.clone().invert());
-      if (delta.elements.every((value, index) => Math.abs(value - new THREE.Matrix4().elements[index]) < 1e-10)) return;
-      this.suppressSync = true;
+      const identity = new THREE.Matrix4();
+      if (delta.elements.every((value, index) => Math.abs(value - identity.elements[index]) < 1e-10)) {
+        useModelerStore.getState().setTree(this.groupDrag.tree, { preserveSelection: true });
+        return;
+      }
       useModelerStore.getState().setTree(applyWorldSelectionDelta(
         this.groupDrag.tree,
         this.groupDrag.roots,
         delta,
         this.groupDrag.wrapperIds,
-      ));
-      requestAnimationFrame(() => { this.suppressSync = false; });
+      ), { preserveSelection: true });
       return;
     }
     const tree = useModelerStore.getState().tree;
@@ -460,7 +465,6 @@ export class GizmoController {
     let transformNode = findTransformNode(tree, selectedId, transformKind);
 
     if (!transformNode) {
-      if (this.wrapping) return;
       const isIdentity = gizmoMode === 'translate'
         ? (this.transformObj.position.lengthSq() < 1e-10)
         : gizmoMode === 'rotate'
@@ -468,10 +472,13 @@ export class GizmoController {
         : (Math.abs(this.transformObj.scale.x - 1) + Math.abs(this.transformObj.scale.y - 1) + Math.abs(this.transformObj.scale.z - 1) < 1e-6);
       if (isIdentity) return;
 
-      this.wrapping = true;
+      // A short drag may produce just one move. Apply it to the wrapper
+      // immediately, in the same undo transaction.
       useModelerStore.getState().wrapSelected(transformKind);
-      requestAnimationFrame(() => { this.wrapping = false; });
-      return;
+      const wrapped = useModelerStore.getState();
+      if (!wrapped.tree || !wrapped.selectedNodeId) return;
+      transformNode = findNode(wrapped.tree, wrapped.selectedNodeId);
+      if (transformNode?.kind !== transformKind) return;
     }
 
     let params: Record<string, number>;
@@ -488,9 +495,7 @@ export class GizmoController {
       if (!isFinite(params[key])) params[key] = (gizmoMode === 'scale' ? 1 : 0);
     }
 
-    this.suppressSync = true;
     useModelerStore.getState().updateNodeParams(transformNode.id, params);
-    requestAnimationFrame(() => { this.suppressSync = false; });
   }
 
   update() {
@@ -509,8 +514,9 @@ export class GizmoController {
   dispose() {
     useModelerStore.getState().cancelHistoryTransaction();
     for (const u of this.unsubs) u();
-    this.engine.scene.remove(this.controls);
-    this.engine.scene.remove(this.ancestorGroup);
+    this.controls.removeEventListener('change', this.engine.invalidate);
+    this.engine.gizmoScene.remove(this.controls);
+    this.engine.gizmoScene.remove(this.ancestorGroup);
     this.controls.dispose();
   }
 }

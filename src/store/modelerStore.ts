@@ -57,7 +57,7 @@ interface ModelerState {
   } | null;
 
   // Actions
-  setTree: (tree: SDFNodeUI | null) => void;
+  setTree: (tree: SDFNodeUI | null, options?: { preserveSelection?: boolean }) => void;
   resetDocument: (tree: SDFNodeUI | null, projectName?: string, namedParameters?: NamedParameter[]) => void;
   selectNode: (id: string | null, mode?: 'replace' | 'toggle' | 'range') => void;
   updateNodeParams: (id: string, params: Record<string, number>) => void;
@@ -486,9 +486,12 @@ export const useModelerStore = create<ModelerState>()((set, get) => ({
   historyIndex: 0,
   historyTransaction: null,
 
-  setTree: (tree) => {
+  setTree: (tree, options) => {
     const state = get();
-    try { set(commit(state, resolveTreeFormulas(normalizeTreeParams(tree), state.namedParameters), { selectedNodeId: null, error: null })); }
+    try {
+      const resolved = resolveTreeFormulas(normalizeTreeParams(tree), state.namedParameters);
+      set(commit(state, resolved, options?.preserveSelection ? { error: null } : { selectedNodeId: null, error: null }));
+    }
     catch (error) { set({ error: error instanceof Error ? error.message : 'Formula is invalid' }); }
   },
 

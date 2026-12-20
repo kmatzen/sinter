@@ -301,6 +301,7 @@ export class ThreeEngine {
 
   private pointerStart: { x: number; y: number } = { x: 0, y: 0 };
   private pointerIsDown = false;
+  private gizmoPointer: number | null = null;
   /**
    * Picking is asynchronous now, so two quick clicks are two in-flight reads
    * that can resolve in either order. Without this, the second click's
@@ -395,10 +396,18 @@ export class ThreeEngine {
   private onPointerDown = (e: PointerEvent) => {
     this.pointerStart = { x: e.clientX, y: e.clientY };
     this.pointerIsDown = true;
+    // TransformControls receives pointerdown first. A tap on a handle must
+    // never select the background or a different surface behind the gizmo.
+    this.gizmoPointer = useViewportStore.getState().dragging ? e.pointerId : null;
+    if (this.gizmoPointer !== null) this.pickSeq++;
   };
 
   private onPointerUp = async (e: PointerEvent) => {
     this.pointerIsDown = false;
+    if (this.gizmoPointer === e.pointerId) {
+      this.gizmoPointer = null;
+      return;
+    }
     // A fingertip's contact centroid wanders farther than a mouse while tapping.
     const dx = e.clientX - this.pointerStart.x;
     const dy = e.clientY - this.pointerStart.y;

@@ -43,3 +43,17 @@ Another tab's save can refresh a clean linked document. Edits racing the refresh
 ## Performance check
 
 Run `npx tsx bench/text.bench.ts` for a small reproducible CPU benchmark. It samples a 48³ grid and runs marching cubes on “Sinter 3D”. The checksum covers samples, positions and triangle indices. Production export uses additional stages including dual contouring and diagnostics. Benchmark timings do not predict complete export time.
+
+## Visual regression checks
+
+Run from the repository root after `npm ci` on Linux.
+
+```sh
+npx playwright install chromium
+npx playwright test --project=golden --workers=1
+npx playwright test --project=chromium e2e/gizmo.spec.ts --workers=1
+```
+
+The golden project uses Chromium with SwiftShader. It checks solid profiles, glyph counters, both lettering examples, the desktop editor, phone drawers, transform handles, tree repair, export preflight and review prompts. The proposal and conflict screenshots use local fixtures. The gizmo interaction tests drag a visible handle with no warm-up click and check the resulting model and undo history.
+
+Inspect the expected, actual and difference images under `test-results/` on failure. For intentional changes, rerun the affected spec with `--update-snapshots=changed`, review each changed PNG in `e2e/golden-snapshots/` and rerun without the update flag.

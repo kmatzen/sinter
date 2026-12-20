@@ -347,7 +347,11 @@ class TransformControls extends Object3D {
         return;
       this.domElement.style.touchAction = "none";
       this.domElement.ownerDocument.addEventListener("pointermove", this.onPointerMove);
+      // A press can arrive before the next rendered frame, especially on
+      // touch where no hover precedes it. Pick and drag in the current frame.
+      this.updateMatrixWorld();
       this.pointerHover(this.getPointer(event));
+      this.plane.updateMatrixWorld();
       this.pointerDown(this.getPointer(event));
     });
     __publicField(this, "onPointerMove", (event) => {

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
 
 /**
  * Golden-image tests for the viewport (#84).
@@ -102,14 +103,11 @@ const PRECONDITION_TIMEOUT = 90_000;
 const SIZE = 192;
 
 async function enterModeler(page: Page) {
-  await page.goto('/', { waitUntil: 'domcontentloaded' });
-  const accept = page.locator('button:has-text("Accept")');
-  if (await accept.isVisible({ timeout: 2000 }).catch(() => false)) await accept.click();
-  const startBtn = page.locator('button:has-text("Start Modeling")').first();
-  if (await startBtn.isVisible({ timeout: 30_000 }).catch(() => false)) await startBtn.click();
-  if (await accept.isVisible({ timeout: 1500 }).catch(() => false)) await accept.click();
-  const continueBtn = page.locator('button:has-text("Continue without account")');
-  if (await continueBtn.isVisible({ timeout: 30_000 }).catch(() => false)) await continueBtn.click();
+  await page.addInitScript(() => {
+    localStorage.setItem('sinter_launched', '1');
+    localStorage.setItem('sinter_cookie_consent', 'accepted');
+  });
+  await page.goto('/app', { waitUntil: 'domcontentloaded' });
   await expect(page.locator('[data-testid="modeler-app"]')).toBeVisible({ timeout: PRECONDITION_TIMEOUT });
   await page.waitForFunction(() => typeof (window as any).__ENGINE_REF__ !== 'undefined', null, {
     timeout: PRECONDITION_TIMEOUT,
@@ -126,16 +124,22 @@ async function enterModeler(page: Page) {
  * produce. That property has to survive #89's move to on-demand rendering,
  * which is part of what this suite is for.
  */
-async function renderScene(page: Page, tree: unknown, camera: { el: number; az: number }): Promise<Buffer> {
+async function renderScene(page: Page, tree: unknown, camera: { el: number; az: number }, pixelKey?: string): Promise<Buffer> {
   await page.evaluate((t) => (window as any).__MODELER_STORE__.setTree(t), tree);
   await page.waitForFunction(
-    () => !!(window as any).__MODELER_STORE__?.sdfDisplay && !(window as any).__MODELER_STORE__?.evaluating,
+    () => {
+      const s = (window as any).__MODELER_STORE__;
+      // OrbitControls can observe the previous scene's camera move one frame
+      // later. Never baseline the reduced-quality interaction shader.
+      return !!s?.sdfDisplay && s.evaluatedTree === s.tree && !s.evaluating &&
+        !(window as any).__ENGINE_REF__.isInteractionActive();
+    },
     null,
     { timeout: PRECONDITION_TIMEOUT },
   );
 
   const dataUrl = await page.evaluate(
-    async ({ cam, size }) => {
+    async ({ cam, size, pixelKey }) => {
       const eng = (window as any).__ENGINE_REF__;
       const disp = (window as any).__MODELER_STORE__.sdfDisplay;
       const [minX, minY, minZ] = disp.bbMin as number[];
@@ -163,6 +167,8 @@ async function renderScene(page: Page, tree: unknown, camera: { el: number; az: 
       eng.camera.updateMatrixWorld();
       eng.sdfMesh.update();
       eng.outlinePass.render();
+      const error = (window as any).__MODELER_STORE__.error;
+      if (error) throw new Error(error);
 
       // Copied through a 2D canvas so the read is independent of whether the
       // WebGL context preserves its drawing buffer — #89 item 9 proposes
@@ -173,32 +179,21 @@ async function renderScene(page: Page, tree: unknown, camera: { el: number; az: 
       probe.height = size;
       const ctx = probe.getContext('2d', { willReadFrequently: true })!;
       ctx.drawImage(eng.renderer.domElement, 0, 0, size, size);
-      return probe.toDataURL('image/png');
+      if (pixelKey) {
+        const rgba = ctx.getImageData(0, 0, size, size).data;
+        if (!rgba.some((v, i) => v !== rgba[i % 4])) throw new Error('Empty viewport');
+        (window as any)[pixelKey] = Array.from(rgba);
+      }
+      const png = probe.toDataURL('image/png');
+      // Synchronize the orbit target before the next scene's wait starts.
+      eng.controls.target.set(cx, cy, cz);
+      eng.controls.update();
+      return png;
     },
-    { cam: camera, size: SIZE },
+    { cam: camera, size: SIZE, pixelKey },
   );
 
   return Buffer.from(dataUrl.split(',')[1], 'base64');
-}
-
-/**
- * Render a scene and stash its raw pixels on `window[key]`, for comparing two
- * renders against each other rather than against a stored file.
- */
-async function stashPixels(page: Page, tree: unknown, camera: { el: number; az: number }, key: string) {
-  await renderScene(page, tree, camera);
-  await page.evaluate(
-    ({ key, size }) => {
-      const eng = (window as any).__ENGINE_REF__;
-      const probe = document.createElement('canvas');
-      probe.width = size;
-      probe.height = size;
-      const ctx = probe.getContext('2d', { willReadFrequently: true })!;
-      ctx.drawImage(eng.renderer.domElement, 0, 0, size, size);
-      (window as any)[key] = Array.from(ctx.getImageData(0, 0, size, size).data);
-    },
-    { key, size: SIZE },
-  );
 }
 
 test.describe('Viewport golden images', () => {
@@ -284,8 +279,8 @@ test.describe('Viewport rendering is translation-invariant', () => {
     const shifted = node('translate', { x: 500, y: -300, z: 400 }, [node('sphere', { radius: 30 })]);
     const camera = { el: 20, az: 35 };
 
-    await stashPixels(page, sphere, camera, '__PX_ORIGIN__');
-    await stashPixels(page, shifted, camera, '__PX_SHIFTED__');
+    await renderScene(page, sphere, camera, '__PX_ORIGIN__');
+    await renderScene(page, shifted, camera, '__PX_SHIFTED__');
 
     const diff = await page.evaluate(() => {
       const a = (window as any).__PX_ORIGIN__ as number[];
@@ -310,3 +305,48 @@ test.describe('Viewport rendering is translation-invariant', () => {
     expect(diff).toBeLessThan(0.01);
   });
 });
+
+// Feed the public JSON constructors through the same decoder as imports and chat.
+// Distinct cameras expose the caps and side walls as well as the face outlines.
+const text = (value: string) => ({ kind: 'textpath', params: { size: 14, depth: 4 }, data: { text: value } });
+const profile = {
+  outer: [[-16,-12],[16,-12],[16,12],[-16,12]],
+  holes: [[[-6,-5],[-6,5],[6,5],[6,-5]]],
+};
+const dimensions = { width: 30, height: 18, depth: 9 };
+const badge = JSON.parse(readFileSync(new URL('../docs/examples/lettering.json', import.meta.url), 'utf8'));
+const constructors = {
+  solids: {
+    rect: { kind: 'rect', params: dimensions },
+    oval: { kind: 'oval', params: dimensions },
+    circle: { kind: 'circle', params: { radius: 10 } },
+    line: { kind: 'line', params: { x1: -10, y1: -8, z1: 2, x2: 16, y2: 10, z2: -7, strokewidth: 6 } },
+    star: { kind: 'star', params: { points: 5, inner: 7, outer: 16, depth: 5 } },
+    polygon: { kind: 'polygon', params: { sides: 6, radius: 14, depth: 6 } },
+    arrow: { kind: 'arrow', params: dimensions },
+    'profile-hole': { kind: 'drawpath', params: { depth: 5 }, data: { profile: JSON.stringify(profile) } },
+  },
+  lettering: {
+    'curved-counter': text('O'),
+    'mixed-contours': text('A8'),
+    'raised-badge': badge.tree,
+    'engraved-badge': { ...badge.tree, kind: 'subtract' },
+  },
+};
+
+for (const [group, scenes] of Object.entries(constructors)) {
+  test('NodeBox ' + group + ' retain their silhouettes and shading', async ({ page }) => {
+    test.slow();
+    await enterModeler(page);
+    for (const [name, input] of Object.entries(scenes)) {
+      const tree = await page.evaluate(async raw => {
+        const { decodeTree } = await import('/src/types/documentDecoder.ts');
+        return decodeTree(raw, { repairMissingIds: true });
+      }, input);
+      const png = await renderScene(page, tree, { el: 18, az: 63 });
+      expect.soft(png, name).toMatchSnapshot('nodebox-' + name + '.png', {
+        threshold: 0.08, maxDiffPixelRatio: 0.005,
+      });
+    }
+  });
+}
