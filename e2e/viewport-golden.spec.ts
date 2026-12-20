@@ -85,6 +85,14 @@ const SCENES: { name: string; tree: unknown; camera: { el: number; az: number };
     camera: { el: 22, az: 25 },
   },
   {
+    name: 'steep-bend',
+    why: 'Both ends of the 150° bend must reach the same height where their tangent regions overlap.',
+    tree: node('bend', { axis: 0, direction: 1, angle: 150, origin: 0, extent: 25 }, [
+      node('box', { width: 78, height: 6, depth: 10 }),
+    ]),
+    camera: { el: 20, az: 75 },
+  },
+  {
     name: 'thin-shell',
     why: 'A thin wall is where an over-relaxed march overshoots and a hit threshold keyed to the wrong quantity punches holes.',
     tree: node('shell', { thickness: 2 }, [node('box', { width: 60, height: 40, depth: 60 })]),
@@ -197,7 +205,7 @@ async function renderScene(page: Page, tree: unknown, camera: { el: number; az: 
 }
 
 test.describe('Viewport golden images', () => {
-  // Software-rendering a sphere tracer five times over.
+  // Software-rendering the sphere tracer for each scene.
   test.slow();
 
   test('renders the reference scenes unchanged', async ({ page }) => {

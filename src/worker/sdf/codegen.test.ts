@@ -170,7 +170,8 @@ describe('generateGLSL', () => {
     expect(twist).toContain('twa_');
     expect(twist).not.toContain('NaN');
     const bend = generateGLSL({ kind: 'bend', child, axis: 'y', direction: 'x', angle: 60, origin: 0, extent: 30 });
-    expect(bend).toContain('bh_');
+    expect(bend).toContain('abs(u)');
+    expect(bend).toContain('inward + d');
     expect(bend).not.toContain('NaN');
   });
 

@@ -4,7 +4,7 @@ import { evaluateSDF } from '../src/worker/sdf/evaluate';
 import { computeBounds } from '../src/worker/sdf/bounds';
 import { bakeMeshField } from '../src/worker/sdf/meshField';
 import { buildHullPlanes } from '../src/worker/sdf/hull';
-import type { SDFNode, Vec3 } from '../src/worker/sdf/types';
+import type { BBox, SDFNode, Vec3 } from '../src/worker/sdf/types';
 
 /**
  * Differential test between the two evaluators.
@@ -128,7 +128,7 @@ const profilePart: SDFNode = {
   } },
 };
 
-const CASES: [string, SDFNode, boolean?][] = [
+const CASES: [name: string, tree: SDFNode, cold?: boolean, sampleBox?: BBox][] = [
   ['spatially grouped profiles', Array.from({ length: 8 }, (_, i): SDFNode => ({
     kind: 'transform', tx: (i * 3 % 8 - 3.5) * 5, ty: 0, tz: 0, rx: 0, ry: 0, rz: i * 15,
     sx: 1, sy: 1.25, sz: 1, child: { kind: 'extrude', depth: 4, profile: {
@@ -187,6 +187,21 @@ const CASES: [string, SDFNode, boolean?][] = [
   ['draft(box)', { kind: 'draft', axis: 'y', angle: 12, reference: 0, child: { kind: 'box', size: [30, 20, 40] } }],
   ['twist(translated box)', { kind: 'twist', axis: 'y', angle: 120, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [12, 24, 8] }, tx: 8, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
   ['bend(translated box)', { kind: 'bend', axis: 'y', direction: 'x', angle: 70, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [8, 40, 10] }, tx: 3, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
+  // The old endpoint switch crosses x ≈ -34.687 at y = 1, outside the
+  // sphere's computed bounds. Pixel (15, 15) samples the repro at (-35, 1, 0).
+  ['bend negative endpoint overlap', {
+    kind: 'bend', axis: 'y', direction: 'x', angle: -60, origin: 10, extent: 20,
+    child: { kind: 'sphere', radius: 1 },
+  }, false, { min: [-36.55, -0.55, -1], max: [-33.35, 2.65, 1] }],
+  // Beyond 90 degrees the overlap can cut through the solid itself. The
+  // lower tail carries this sphere across the switch near (-6.52, 19.06).
+  ['bend 120 degrees across the lower tail', {
+    kind: 'bend', axis: 'x', direction: 'y', angle: 120, origin: 10, extent: 20,
+    child: {
+      kind: 'transform', child: { kind: 'sphere', radius: 2 },
+      tx: -16.5, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
+    },
+  }, false, { min: [-10.5, 15, -2], max: [-2.5, 23, 2] }],
   ['hull(separated spheres)', (() => {
     const a: SDFNode = { kind: 'transform', child: { kind: 'sphere', radius: 4 }, tx: -9, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 };
     const b: SDFNode = { kind: 'transform', child: { kind: 'sphere', radius: 3 }, tx: 8, ty: 3, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 };
@@ -261,10 +276,10 @@ const RES = 32;
 const SLICES = [0.2, 0.5, 0.8];
 
 test.describe('CPU and GPU evaluators agree', () => {
-  for (const [name, tree, cold] of CASES) {
+  for (const [name, tree, cold, sampleBox] of CASES) {
     test(name, async ({ page }) => {
       await page.goto('/');
-      const bb = computeBounds(tree);
+      const bb = sampleBox ?? computeBounds(tree);
       const compiled = bakedShader(tree, cold);
       const src = FRAG(compiled.src);
 

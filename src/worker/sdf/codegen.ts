@@ -3,7 +3,7 @@ import { pruningBox, type Guard } from './pruning';
 import type { SDFNode } from './types';
 import { hasGlyphOutlines, sdfSourceId, SDF_PARAM_EPSILON } from './types';
 import { linearWindow, circularWindow } from './patternWindow';
-import { computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
+import { bendInfo, computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
 import { arcGeometry } from './profile';
 
 let varCounter = 0;
@@ -781,32 +781,40 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return emitNode(node.child, pVar, lines);
-      const axis = node.axis;
-      const direction = node.direction;
-      const rateValue = node.angle * Math.PI / 180 / node.extent;
-      const radiusValue = 1 / rateValue;
-      const half = node.extent / 2;
-      const hiTheta = rateValue * half, loTheta = -hiTheta;
-      const hiC = Math.cos(hiTheta), hiS = Math.sin(hiTheta), loC = Math.cos(loTheta), loS = Math.sin(loTheta);
-      const hiU = radiusValue * hiS, hiV = radiusValue * (1 - hiC);
-      const loU = radiusValue * loS, loV = radiusValue * (1 - loC);
+      const { axis, direction } = node;
+      const { frame, innerRadius, innerEdge, bounds } = bendInfo(node);
+      const origin = up(node.origin), radius = up(frame.radius), half = up(frame.half);
+      const sign = up(frame.sign), sin = up(frame.sin), cos = up(frame.cos);
+      const a = up(innerRadius);
       const bp = `bp_${result}`;
-      lines.push(`vec3 ${bp} = ${pVar};`);
-      lines.push(`float bu_${result} = ${pVar}.${axis} - ${up(node.origin)}, bv_${result} = ${pVar}.${direction};`);
-      lines.push(`float bh_${result} = (bu_${result} - ${up(hiU)}) * ${up(hiC)} + (bv_${result} - ${up(hiV)}) * ${up(hiS)};`);
-      lines.push(`float bl_${result} = (bu_${result} - ${up(loU)}) * ${up(loC)} + (bv_${result} - ${up(loV)}) * ${up(loS)};`);
-      lines.push(`if (bh_${result} > 0.0) {`);
-      lines.push(`  ${bp}.${axis} = ${up(node.origin + half)} + bh_${result};`);
-      lines.push(`  ${bp}.${direction} = -(bu_${result} - ${up(hiU)}) * ${up(hiS)} + (bv_${result} - ${up(hiV)}) * ${up(hiC)};`);
-      lines.push(`} else if (bl_${result} < 0.0) {`);
-      lines.push(`  ${bp}.${axis} = ${up(node.origin - half)} + bl_${result};`);
-      lines.push(`  ${bp}.${direction} = -(bu_${result} - ${up(loU)}) * ${up(loS)} + (bv_${result} - ${up(loV)}) * ${up(loC)};`);
-      lines.push(`} else {`);
-      lines.push(`  ${bp}.${axis} = ${up(node.origin)} + atan(${up(Math.sign(radiusValue))} * bu_${result}, ${up(Math.sign(radiusValue))} * (${up(radiusValue)} - bv_${result})) / ${up(rateValue)};`);
-      lines.push(`  ${bp}.${direction} = ${up(radiusValue)} - ${up(Math.sign(radiusValue))} * length(vec2(bu_${result}, ${up(radiusValue)} - bv_${result}));`);
-      lines.push(`}`);
+      // Match sourceU/sourceV and limitBendStep. Local names are scoped
+      // so nested bends can share the same projection code.
+      lines.push(`float ${result};
+{
+  vec3 ${bp} = ${pVar};
+  float u = ${pVar}.${axis} - ${origin};
+  float w = ${sign} * ${pVar}.${direction};
+  float along = abs(u) * ${cos} + w * ${sin} - ${up(frame.endU)};
+  float v;
+  if (along > 0.0) {
+    ${bp}.${axis} = ${origin} + (u < 0.0 ? -1.0 : 1.0) * (${half} + along);
+    v = w * ${cos} + ${up(frame.endV)} - abs(u) * ${sin};
+  } else {
+    float y = ${radius} - w;
+    ${bp}.${axis} = ${origin} + (u == 0.0 ? 0.0 : atan(u, y) * ${radius});
+    v = u == 0.0 ? w : w - u * (u / (length(vec2(u, y)) + y));
+  }
+  ${bp}.${direction} = ${sign} * v;
+  float inward = v - ${up(innerEdge)};
+  vec3 gap = max(vec3(${bounds.min.map(up)}) - ${pVar}, ${pVar} - vec3(${bounds.max.map(up)}));
+  ${result} = max(inward, max(gap.x, max(gap.y, gap.z)));
+  if (inward < ${a}) {`);
       const child = emitNode(node.child, bp, lines);
-      lines.push(`float ${result} = ${child} / ${up(fieldScale(node))};`);
+      lines.push(`    float d = ${child} / ${up(fieldScale(node))};
+    if (d > 0.0 && inward + d > 0.0) d *= (2.0 * ${a} - inward) / (2.0 * ${a} + d);
+    ${result} = max(${result}, d);
+  }
+}`);
       return result;
     }
     case 'transform': {

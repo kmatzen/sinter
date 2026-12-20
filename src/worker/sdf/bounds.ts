@@ -1,8 +1,35 @@
 import type { SDFNode, BBox, Vec3 } from './types';
 import { SDF_PARAM_EPSILON } from './types';
 import { hasGlyphOutlines } from './types';
-import { axisIndex, bendRate, bendScale, conservativeBendBounds } from './bend';
+import { axisIndex, bendFrame, conservativeBendBounds } from './bend';
 import { profileLoopBoundsPoints } from './profile';
+
+type Bend = Extract<SDFNode, { kind: 'bend' }>;
+
+function prepareBend(node: Bend) {
+  const axis = axisIndex(node.axis), direction = axisIndex(node.direction);
+  const frame = bendFrame(node.angle, node.extent);
+  const child = computeBounds(node.child);
+  // Read this edge directly. Subtracting two large radii loses precision
+  // when the angle approaches zero. Validation rejects folded sections.
+  const inward = frame.sign > 0 ? child.max[direction] : -child.min[direction];
+  const innerEdge = Math.max(0, Math.min(inward, frame.radius * (1 - 1e-6)));
+  return {
+    axis, direction, frame, innerEdge, innerRadius: frame.radius - innerEdge,
+    bounds: conservativeBendBounds(child, axis, direction, node.angle, node.origin, node.extent),
+  };
+}
+
+// Immutable SDF trees share the projection data across samples and cells.
+const bendCache = new WeakMap<Bend, ReturnType<typeof prepareBend>>();
+export function bendInfo(node: Bend) {
+  let info = bendCache.get(node);
+  if (!info) {
+    info = prepareBend(node);
+    bendCache.set(node, info);
+  }
+  return info;
+}
 
 export function computeBounds(node: SDFNode): BBox {
   switch (node.kind) {
@@ -92,9 +119,11 @@ export function computeBounds(node: SDFNode): BBox {
       for (const index of perpendicular) { result.min[index] = -radius; result.max[index] = radius; }
       return result;
     }
-    case 'bend':
+    case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return computeBounds(node.child);
-      return conservativeBendBounds(computeBounds(node.child), axisIndex(node.axis), axisIndex(node.direction), node.origin);
+      const { bounds } = bendInfo(node);
+      return { min: [...bounds.min], max: [...bounds.max] };
+    }
     case 'mirror': {
       const cb = computeBounds(node.child);
       return {
@@ -381,8 +410,8 @@ function computeFieldScale(node: SDFNode, childScale = fieldScale): number {
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return childScale(node.child);
-      const bounds = computeBounds(node.child);
-      return childScale(node.child) * bendScale(bounds, axisIndex(node.direction), bendRate(node.angle, node.extent));
+      const { frame, innerRadius } = bendInfo(node);
+      return childScale(node.child) * (frame.radius / innerRadius);
     }
     case 'shell':
       return childScale(node.child) * MODIFIER_DISTANCE_SAFETY;

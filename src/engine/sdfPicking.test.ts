@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { attributePath, attributePoint, pickingCompileStats, resetPickingCompileCache } from './sdfPicking';
+import { attributePath, attributePoint, attributePointDetails, pickingCompileStats, resetPickingCompileCache } from './sdfPicking';
 import { NODE_DEFAULTS, NODE_LABELS } from '../types/operations';
 import type { SDFNodeUI } from '../types/operations';
 import type { Vec3 } from '../worker/sdf/types';
@@ -98,6 +98,26 @@ describe('attributePath', () => {
     const child = node('union', {}, [shiftedWide, shiftedSmall]);
     const pattern = node('linearPattern', { axisX: 1, axisY: 0, axisZ: 0, count: 3, spacing: 20 }, [child]);
     expect(attributePoint(pattern, [42.5, 0, 0])).toBe(wide.id);
+  });
+
+  it('undoes a bend before attributing a lower-tail hit to a union leaf', () => {
+    const sphere = node('sphere', { radius: 2 });
+    const tail = node('translate', { x: -20 }, [sphere]);
+    const other = node('translate', { x: -8 }, [node('sphere', { radius: 2 })]);
+    const union = node('union', {}, [other, tail]);
+    const bend = node('bend', { axis: 0, direction: 1, angle: 120, origin: 10, extent: 20 }, [union]);
+    // At x = -20 the lower continuation has run 20 mm along the -60° tangent.
+    const r = 30 / Math.PI;
+    const hit: Vec3 = [-r * Math.sqrt(3) / 2, r / 2 + 10 * Math.sqrt(3), 2];
+    const attribution = attributePointDetails(bend, hit)!;
+    expect(attribution.path).toEqual([bend.id, union.id, tail.id, sphere.id]);
+    expect(attribution.localPoint).toEqual([expect.closeTo(0, 10), expect.closeTo(0, 10), 2]);
+  });
+
+  it('treats a sub-epsilon bend as an exact identity when picking', () => {
+    const sphere = node('sphere', { radius: 2 });
+    const bend = node('bend', { angle: -1e-7, origin: 500 }, [sphere]);
+    expect(attributePointDetails(bend, [2, 0, 0])?.localPoint).toEqual([2, 0, 0]);
   });
 
   it('selects an imported mesh instead of clearing the selection', () => {

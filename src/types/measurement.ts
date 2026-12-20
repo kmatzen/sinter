@@ -1,6 +1,7 @@
 import type { SDFNodeUI } from './operations';
 import { toSDFNode } from '../worker/sdf/convert';
 import { computeBounds } from '../worker/sdf/bounds';
+import { forwardBendPoint } from '../worker/sdf/bend';
 import { formatLength, type DisplayUnit, type UnitPreferences } from './units';
 
 export type Point3 = [number, number, number];
@@ -12,6 +13,8 @@ export interface MeasurementAnchor {
   path?: string[];
   patternInstances?: Record<string, number>;
   mirrorSigns?: Record<string, Point3>;
+  /** Earlier pins skipped bends during picking and already include their displacement. */
+  bendLocal?: boolean;
 }
 export interface PinnedMeasurement {
   id: string;
@@ -33,7 +36,7 @@ export function anchorPoint(anchor: MeasurementAnchor, min?: Point3, max?: Point
 
 export function makeAnchor(
   point: Point3, nodeId: string, min?: Point3, max?: Point3,
-  metadata?: Pick<MeasurementAnchor, 'path' | 'patternInstances' | 'mirrorSigns'>,
+  metadata?: Pick<MeasurementAnchor, 'path' | 'patternInstances' | 'mirrorSigns' | 'bendLocal'>,
   fallback: Point3 = point,
 ): MeasurementAnchor {
   const normalized = [0, 1, 2].map((axis) => {
@@ -50,13 +53,15 @@ export function makeTargetMeasurementAnchor(
 ): MeasurementAnchor | null {
   const nodeId = attribution.path[attribution.path.length - 1];
   if (!nodeId) return null;
-  const leaf = findMeasurementNode(tree, nodeId);
-  const sdf = leaf ? toSDFNode(leaf) : null;
+  const nodes = currentPathToNode(tree, nodeId);
+  if (!nodes) return null;
+  const sdf = toSDFNode(nodes[nodes.length - 1]);
   if (!sdf) return null;
   const bounds = computeBounds(sdf);
   if ([...bounds.min, ...bounds.max].some((value) => !Number.isFinite(value))) return null;
   return makeAnchor(attribution.localPoint, nodeId, bounds.min, bounds.max, {
     path: [...attribution.path],
+    ...(nodes.some((node) => node.kind === 'bend') ? { bendLocal: true } : {}),
     patternInstances: { ...attribution.patternInstances },
     mirrorSigns: Object.fromEntries(Object.entries(attribution.mirrorSigns).map(([id, signs]) => [id, [...signs] as Point3])),
   }, fallback);
@@ -106,7 +111,9 @@ export function resolveMeasurementAnchor(tree: SDFNodeUI | null, anchor: Measure
     if (node.kind === 'translate') point = [point[0] + p.x, point[1] + p.y, point[2] + p.z];
     else if (node.kind === 'scale') point = [point[0] * p.x, point[1] * p.y, point[2] * p.z];
     else if (node.kind === 'rotate') point = rotateForward(point, node);
-    else if (node.kind === 'mirror') {
+    else if (node.kind === 'bend' && (anchor.bendLocal || !anchor.path.includes(node.id))) {
+      point = forwardBendPoint(point, p.axis, p.direction, p.angle, p.origin, p.extent);
+    } else if (node.kind === 'mirror') {
       const signs = anchor.mirrorSigns?.[node.id];
       if (!signs) return null;
       point = [p.mirrorX ? Math.abs(point[0]) * signs[0] : point[0], p.mirrorY ? Math.abs(point[1]) * signs[1] : point[1], p.mirrorZ ? Math.abs(point[2]) * signs[2] : point[2]];

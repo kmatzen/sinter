@@ -4,8 +4,8 @@ import type { SDFNode, Vec3 } from './types';
 import { hasGlyphOutlines, SDF_PARAM_EPSILON } from './types';
 import { sampleMeshField } from './meshField';
 import { linearWindow, circularWindow } from './patternWindow';
-import { computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
-import { axisIndex, inverseBendPoint } from './bend';
+import { bendInfo, computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
+import { axisIndex, limitBendStep, sourceU, sourceV } from './bend';
 import { extrudeDistance, profilePlaneCoordinates, revolveDistance } from './profile';
 
 /**
@@ -350,8 +350,24 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evalAt(node.child, px, py, pz);
-      const q = inverseBendPoint([px, py, pz], axisIndex(node.axis), axisIndex(node.direction), node.angle, node.origin, node.extent);
-      return evalAt(node.child, q[0], q[1], q[2]) / cachedFieldScale(node);
+      const { axis, direction, frame, innerRadius, innerEdge, bounds } = bendInfo(node);
+      const u = (axis === 0 ? px : axis === 1 ? py : pz) - node.origin;
+      const w = frame.sign * (direction === 0 ? px : direction === 1 ? py : pz);
+      const v = sourceV(frame, u, w);
+      const s = v - innerEdge;
+      // A radial limit alone would let large outer offsets grow without
+      // bound along the unaffected axis. Keep the world box as a lower bound.
+      const { min, max } = bounds;
+      const floor = Math.max(s, min[0] - px, px - max[0], min[1] - py, py - max[1], min[2] - pz, pz - max[2]);
+      if (s >= innerRadius) return floor;
+      const axial = node.origin + sourceU(frame, u, w);
+      const radial = frame.sign * v;
+      const d = evalAt(node.child,
+        axis === 0 ? axial : direction === 0 ? radial : px,
+        axis === 1 ? axial : direction === 1 ? radial : py,
+        axis === 2 ? axial : direction === 2 ? radial : pz,
+      ) / cachedFieldScale(node);
+      return Math.max(floor, limitBendStep(d, s, innerRadius));
     }
     case 'transform': {
       // Inverse transform the point: R^-1((p - t) / s).

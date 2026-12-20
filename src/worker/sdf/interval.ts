@@ -1,8 +1,8 @@
 import { sampleMeshField } from './meshField';
 import type { SDFNode, BBox, Vec3 } from './types';
 import { SDF_PARAM_EPSILON } from './types';
-import { computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
-import { evaluateSDF } from './evaluate';
+import { bendInfo, computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
+import { limitBendStep, sourceU, sourceV } from './bend';
 import { circularWindow } from './patternWindow';
 
 /**
@@ -257,18 +257,35 @@ export function evaluateInterval(node: SDFNode, box: BBox): Interval {
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evaluateInterval(node.child, box);
-      const center: Vec3 = [
-        (box.min[0] + box.max[0]) / 2,
-        (box.min[1] + box.max[1]) / 2,
-        (box.min[2] + box.max[2]) / 2,
-      ];
-      const radius = Math.hypot(
-        (box.max[0] - box.min[0]) / 2,
-        (box.max[1] - box.min[1]) / 2,
-        (box.max[2] - box.min[2]) / 2,
-      );
-      const value = evaluateSDF(node, center);
-      return I(value - radius, value + radius);
+      const { axis, direction, frame, innerRadius, innerEdge, bounds } = bendInfo(node);
+      const coords = [x, y, z];
+      const u = addK(coords[axis], -node.origin);
+      const w = mulK(coords[direction], frame.sign);
+      // In the reflected plane, sourceV increases with w and decreases
+      // with |u|, including across the junction of the arc and each tail.
+      const absU = absI(u);
+      const v = I(sourceV(frame, absU.hi, w.lo), sourceV(frame, absU.lo, w.hi));
+      const s = addK(v, -innerEdge);
+      let floor = s;
+      for (let i = 0; i < 3; i++) {
+        floor = maxI(floor, maxI(addK(neg(coords[i]), bounds.min[i]), addK(coords[i], -bounds.max[i])));
+      }
+      if (s.lo >= innerRadius) return floor;
+
+      // sourceU is increasing in u. Its derivative in w has the sign of u.
+      // This also covers a cell crossing the discontinuity behind the center.
+      const mapped: BBox = { min: [...box.min], max: [...box.max] };
+      mapped.min[axis] = node.origin + sourceU(frame, u.lo, u.lo < 0 ? w.hi : w.lo);
+      mapped.max[axis] = node.origin + sourceU(frame, u.hi, u.hi < 0 ? w.lo : w.hi);
+      const radial = mulK(v, frame.sign);
+      mapped.min[direction] = radial.lo;
+      mapped.max[direction] = radial.hi;
+      const d = mulK(evaluateInterval(node.child, mapped), 1 / fieldScale(node));
+      // Before the center the step increases in d and decreases in s.
+      return maxI(floor, I(
+        limitBendStep(d.lo, Math.min(s.hi, innerRadius), innerRadius),
+        limitBendStep(d.hi, s.lo, innerRadius),
+      ));
     }
     case 'transform': {
       if (!isFinite(node.sx) || !isFinite(node.sy) || !isFinite(node.sz) ||

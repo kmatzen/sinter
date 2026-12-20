@@ -97,6 +97,22 @@ describe('useEvaluator', () => {
     expect(preview!.bbMax[0]).toBeGreaterThan(70);
   });
 
+  it('refreshes bend limits when dragging a child transform', () => {
+    const move = translatedSphere(1);
+    const first: SDFNodeUI = {
+      id: 'bend-1', kind: 'bend', label: 'Bend', enabled: true,
+      params: { axis: 1, direction: 0, angle: 60, origin: 0, extent: 30 }, children: [move],
+    };
+    const next = { ...first, children: [{ ...move, params: { ...move.params, x: 9 } }] };
+    const current: SDFDisplayData = {
+      ...generateSDFFunction(toSDFNode(first)!), bbMin: [-10, -10, -10], bbMax: [10, 10, 10],
+    };
+    const preview = optimisticUniformDisplay(next, current, undefined, false, first);
+    const rebuilt = generateSDFFunction(toSDFNode(next)!);
+    expect(preview?.glsl).toEqual(current.glsl);
+    expect(preview?.paramValues).toEqual(rebuilt.paramValues);
+  });
+
   it('patches transform-owned uniforms from compiler metadata', () => {
     const first = translatedSphere(1);
     const compiled = generateSDFFunction(toSDFNode(first)!, { hotSourceIds: ['move-1'] });

@@ -15,6 +15,9 @@ function transformEdits(before: SDFNodeUI | null, after: SDFNodeUI | null): SDFN
   const changed: SDFNodeUI[] = [];
   const visit = (a: SDFNodeUI, b: SDFNodeUI): boolean => {
     if (a === b) return true;
+    // Moving a child changes its bend's radius limit, scale and world box.
+    // Patching just the transform would clip the preview against old bounds.
+    if (b.kind === 'bend') return false;
     if (a.id !== b.id || a.kind !== b.kind || a.enabled !== b.enabled || a.data !== b.data || a.children.length !== b.children.length) return false;
     if (a.params !== b.params) {
       if (b.kind !== 'translate' && b.kind !== 'rotate' && b.kind !== 'scale') return false;

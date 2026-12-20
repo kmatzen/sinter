@@ -1,5 +1,6 @@
 import type { SDFNodeUI } from '../types/operations';
 import type { Vec3 } from '../worker/sdf/types';
+import { axisIndex, inverseBendPoint } from '../worker/sdf/bend';
 import { toSDFNode } from '../worker/sdf/convert';
 import { evaluateSDF } from '../worker/sdf/evaluate';
 import { circularWindow, linearWindow } from '../worker/sdf/patternWindow';
@@ -179,6 +180,16 @@ function attribute(ui: SDFNodeUI, p: Vec3, trace: PointAttribution, cache: Compi
   if (ui.kind === 'translate' || ui.kind === 'rotate' || ui.kind === 'scale') {
     if (enabledChildren.length === 0) return false;
     return descend(enabledChildren[0], inverseTransform(ui, p), trace, cache);
+  }
+
+  // Undo the bend before choosing a Boolean branch or recording a leaf-local hit.
+  if (ui.kind === 'bend') {
+    const bend = compile(cache, ui);
+    if (!bend || bend.kind !== 'bend' || !enabledChildren.length) return false;
+    const local = inverseBendPoint(
+      p, axisIndex(bend.axis), axisIndex(bend.direction), bend.angle, bend.origin, bend.extent,
+    );
+    return descend(enabledChildren[0], local, trace, cache);
   }
 
   // Mirror: fold point

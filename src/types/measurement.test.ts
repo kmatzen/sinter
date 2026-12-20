@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SDFNodeUI } from './operations';
 import { NODE_DEFAULTS, NODE_LABELS } from './operations';
 import { attributePointDetails } from '../engine/sdfPicking';
+import { decodeProjectDocument } from './documentDecoder';
 import { exactRadialMeasurement, formatMeasurement, makeAnchor, makeTargetMeasurementAnchor, measureAnchors, measurePoints, resolveMeasurementAnchor, resolveMeasurementAnchors } from './measurement';
 
 let id = 0;
@@ -65,6 +66,38 @@ describe('measurement math', () => {
     expect(resolveMeasurementAnchor(pattern, anchor)).toEqual(hit);
     const changed = { ...pattern, params: { ...pattern.params, spacing: 30 } };
     expect(resolveMeasurementAnchor(changed, anchor)).toEqual([32, 0, 0]);
+  });
+
+  it('keeps a pin on the bent arc after reload and changes to the bend angle', () => {
+    const sphere = node('sphere', { radius: 2 });
+    const moved = node('translate', { y: 1, z: 4 }, [sphere]);
+    const bend = node('bend', { axis: 2, direction: 1, angle: -120, origin: 1, extent: 12 }, [moved]);
+    const r = 18 / Math.PI, c = Math.sqrt(3) / 2;
+    const hit: [number, number, number] = [2, c - r * (1 - c), 1 + (r + 1) / 2];
+    const anchor = makeTargetMeasurementAnchor(bend, attributePointDetails(bend, hit)!, hit)!;
+    const pin = { id: 'arc', createdAt: '2026-09-06T12:00:00Z', anchors: [anchor] };
+    const saved = decodeProjectDocument({ version: 2, tree: bend, measurements: [pin] }).measurements[0].anchors[0];
+    expect(() => decodeProjectDocument({
+      version: 2, tree: bend, measurements: [{ ...pin, anchors: [{ ...anchor, bendLocal: 'false' }] }],
+    })).toThrow(/bendLocal/);
+    expect(resolveMeasurementAnchor(bend, saved)).toEqual([2, expect.closeTo(hit[1], 10), expect.closeTo(hit[2], 10)]);
+    const change = (angle: number) => ({ ...bend, params: { ...bend.params, angle } });
+    expect(resolveMeasurementAnchor(change(120), saved)).toEqual([
+      2, expect.closeTo(c + r * (1 - c), 10), expect.closeTo(1 + (r - 1) / 2, 10),
+    ]);
+    expect(resolveMeasurementAnchor(change(1e-7), saved)).toEqual([2, expect.closeTo(1, 10), expect.closeTo(4, 10)]);
+  });
+
+  it('replays a newly wrapped bend tail without double-bending older pins', () => {
+    const box = node('box', { width: 40, height: 2, depth: 2 });
+    const bend = node('bend', { axis: 0, direction: 1, angle: 120, origin: 10, extent: 20 }, [box]);
+    const anchor = makeAnchor([-20, 0, 1], box.id, [-20, -1, -1], [20, 1, 1], { path: [box.id] });
+    const r = 30 / Math.PI;
+    expect(resolveMeasurementAnchor(bend, anchor)).toEqual([
+      expect.closeTo(-r * Math.sqrt(3) / 2, 10), expect.closeTo(r / 2 + 10 * Math.sqrt(3), 10), 1,
+    ]);
+    const legacy = { ...anchor, path: [bend.id, box.id] };
+    expect(resolveMeasurementAnchor(bend, legacy)).toEqual(legacy.fallback);
   });
 
   it('retains circular-pattern and mirror instance identity', () => {

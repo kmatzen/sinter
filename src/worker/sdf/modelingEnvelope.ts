@@ -104,7 +104,7 @@ export function validateModelingEnvelope(root: SDFNode): void {
         const bounds = computeBounds(node.child);
         const direction = axisIndex(node.direction);
         const metric = bendMinimumMetric(bounds.min[direction], bounds.max[direction], bendRate(node.angle, node.extent));
-        if (metric < 0.1) throw new ModelingEnvelopeError('bend radius intersects or approaches the child cross-section');
+        if (metric < 0.1) throw new ModelingEnvelopeError('bend radius intersects or approaches the child cross-section, or the section lies beyond the bend center. Reduce the angle or increase the extent.');
         visit(node.child, scale, scaleRatio); return;
       }
       case 'transform': {
