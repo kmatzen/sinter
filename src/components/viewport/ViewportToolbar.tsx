@@ -270,7 +270,7 @@ export function ViewportToolbar({ engine, topToolbarRef }: { engine: ThreeEngine
           </select>
           <select aria-label="Preview quality" title="Viewport quality only. Export resolution stays unchanged."
             className="max-w-20 rounded px-1 py-1 text-[11px] tap-h"
-            style={{ background: 'var(--bg-elevated)', color: 'var(--text-secondary)' }}
+            style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
             value={previewQuality} onChange={event => useViewportStore.setState({ previewQuality: event.target.value as typeof previewQuality })}>
             <option value="auto">Auto</option>
             <option value="draft">Draft</option>

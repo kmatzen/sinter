@@ -292,11 +292,11 @@ export function NodeTreeContent({ onClose }: { onClose?: () => void } = {}) {
           <span className="mr-auto">Combine</span>
           {(['union', 'subtract', 'intersect'] as const).map(mode =>
             <button key={mode} type="button" aria-pressed={combineMode === mode} onClick={() => setCombineMode(mode)}
-              className="rounded px-1.5 py-1 capitalize tap-h"
-              style={{ color: combineMode === mode ? 'var(--bg-deep)' : 'var(--text-secondary)',
+              className="rounded px-1.5 py-1 capitalize tap"
+              style={{ color: combineMode === mode ? 'var(--bg-deep)' : 'var(--text-primary)',
                 background: combineMode === mode ? 'var(--accent)' : 'var(--bg-elevated)' }}>{mode}</button>)}
         </div>
-        <p className="mt-1" style={{ color: 'var(--text-muted)' }}>
+        <p className="mt-1" style={{ color: 'var(--text-primary)' }}>
           {combineMode === 'union' ? 'Join shapes' : combineMode === 'subtract' ? 'Cut the target with the new shape' : 'Keep only the overlap'}. Empty slots fill first.
         </p>
       </div>}

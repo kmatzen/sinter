@@ -76,7 +76,7 @@ function ShapeTile({ kind, color }: { kind: string; color: string }) {
       title={`Add ${label}`}
     >
       <span style={{ color }}>{ICONS[kind]}</span>
-      <span className="text-[11px] leading-tight" style={{ color: 'var(--text-muted)' }}>
+      <span className="text-[11px] leading-tight" style={{ color: 'var(--text-primary)' }}>
         {label}
       </span>
     </button>
