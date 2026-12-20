@@ -1,3 +1,4 @@
+import { cannotImprove } from './pruning';
 import type { SDFNode, Vec3 } from './types';
 import { hasGlyphOutlines, SDF_PARAM_EPSILON } from './types';
 import { sampleMeshField } from './meshField';
@@ -158,6 +159,7 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
       return revolveDistance(node.profile, node.axis, node.angle, [px, py, pz], node.plane, node.frame);
     case 'union': {
       const a = evalAt(node.a, px, py, pz);
+      if (node.k <= SDF_PARAM_EPSILON && cannotImprove(node.b, px, py, pz, a)) return a;
       const b = evalAt(node.b, px, py, pz);
       if (node.k > SDF_PARAM_EPSILON) {
         const h = Math.max(0, Math.min(1, 0.5 + 0.5 * (b - a) / node.k));
@@ -167,6 +169,7 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     }
     case 'subtract': {
       const a = evalAt(node.a, px, py, pz);
+      if (node.k <= SDF_PARAM_EPSILON && cannotImprove(node.b, px, py, pz, -a)) return a;
       const b = evalAt(node.b, px, py, pz);
       if (node.k > SDF_PARAM_EPSILON) {
         const h = Math.max(0, Math.min(1, 0.5 - 0.5 * (a + b) / node.k));

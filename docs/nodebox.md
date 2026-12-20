@@ -44,6 +44,15 @@ Another tab's save can refresh a clean linked document. Edits racing the refresh
 
 Run `npx tsx bench/text.bench.ts` for a small reproducible CPU benchmark. It samples a 48³ grid and runs marching cubes on “Sinter 3D”. The checksum covers samples, positions and triangle indices. Production export uses additional stages including dual contouring and diagnostics. Benchmark timings do not predict complete export time.
 
+### Branch pruning
+
+Sharp unions and differences can skip expensive right-hand subtrees. After sampling the left operand `a`, the evaluator skips the other operand `b` only when a lower bound proves `b > a` for a union or `b > -a` for a difference. It returns the sampled value of `a`. Using a box distance as the result would change the field seen by modifiers and mesh extraction.
+
+The test uses the largest gap outside a box, accounting for non-uniform scale. Eligible branches include groups of primitives, untapered straight-sided extrusions, transforms, mirrors and patterns. Smooth operations and intersections still evaluate both operands. Unsupported fields can still benefit from pruning further down their tree. The shader uses a higher cost threshold and skips the optimization on branches with live uniforms, so a drag cannot invalidate a baked bound.
+
+- `npx tsx bench/pruning.bench.ts` times grid sampling and marching cubes on 16 separated profiles and a sphere control. Compare the checksums and median timings across revisions.
+- After installing Playwright Chromium, `npx tsx bench/pruning-render.bench.ts` compares static and exhaustive ray marching for eight profiles. It checks an 8-bit depth image and interleaves timed draws including readback. This measures SwiftShader on the host CPU. Hardware results depend on branch divergence, scene layout and driver.
+
 ## Visual regression checks
 
 Run from the repository root after `npm ci` on Linux.

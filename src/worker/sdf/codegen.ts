@@ -1,3 +1,4 @@
+import { pruningBox } from './pruning';
 import type { SDFNode } from './types';
 import { hasGlyphOutlines, sdfSourceId, SDF_PARAM_EPSILON } from './types';
 import { linearWindow, circularWindow } from './patternWindow';
@@ -73,45 +74,30 @@ function g(n: number): string {
 }
 
 /**
- * Bounding-box early-out, deliberately disabled. Measured, not assumed.
- *
- * The comment here used to say the discontinuity caused jagged artifacts on
- * sharp features, and to imply the cost of evaluating every node every step was the
- * price of correctness. Both halves have now been tested (#89 item 7), and the
- * conclusion is stronger: a correct version exists, and it is *slower*.
- *
- * **Returning the box distance is unsound as a field.** It is a valid lower
- * bound, so marching is safe, but it is not 1-Lipschitz — and `round`, `offset`
- * and `shell` all read a non-zero level set of their child, so a child that
- * under-reports distance puts their offset surface in the wrong place. It also
- * stops `union` being the pointwise minimum and stops the interval enclosure
- * containing the field, which the mesher's octree prunes on. The property
- * suites fail on all of those. That is very likely what the artifacts were.
- *
- * **An exact version is possible.** A boolean can skip an operand when it can
- * prove the operand cannot change the answer — for `min(a,b)`, when
- * `distToBox(b) / fieldScale(b) >= a` — and then return the answer it already
- * had. The value is bit-identical, so nothing about the field changes. That
- * version passes the property suites, all 19 parity cases, and the golden
- * images.
- *
- * **And it is 10-14% slower on the GPU.** Measured at 700x700, minimum of 15
- * renders, three interleaved passes in both orders, on a model built for it —
- * eight spatially disjoint parts. A fragment shader executes divergent branches
- * by masking, not by skipping: neighbouring pixels in a warp are at different
- * distances from different parts, so both sides run anyway and only the results
- * are masked. What is left is the guard's own arithmetic, paid unconditionally
- * at every boolean on every march step.
- *
- * On the CPU it is a wash, because the export never marches — the octree in
- * `gridEval.ts` already prunes empty space by interval enclosure, so by the
- * time `evaluateSDF` is called we are near a surface and the guard never fires.
- *
- * So this stays stubbed, and the reason is the measurement rather than the
- * artifacts.
+ * #89 measured a 10–14% GPU regression guarding cheap operands. Reserve
+ * divergence for expensive static branches. A live uniform can move its
+ * geometry without regenerating GLSL, so never bake a box for such a branch.
+ * Keep the first operand's actual field, never substitute a box distance.
  */
-function emitBBoxEarlyOut(_node: SDFNode, _pVar: string, _result: string, _lines: string[]): boolean {
-  return false;
+function emitSharpBoolean(node: Extract<SDFNode, { kind: 'union' | 'subtract' }>, p: string, result: string, lines: string[]) {
+  const a = emitNode(node.a, p, lines);
+  const start = paramIndex;
+  const body: string[] = [];
+  const b = emitNode(node.b, p, body);
+  const combine = node.kind === 'union' ? `min(${a}, ${b})` : `max(${a}, -${b})`;
+  const guard = start === paramIndex ? pruningBox(node.b) : null;
+  if (!guard || guard.cost < 24) {
+    lines.push(...body, `float ${result} = ${combine};`);
+    return result;
+  }
+  const threshold = node.kind === 'union' ? a : `-${a}`;
+  // Allow for float32 arithmetic and the six-decimal constants emitted by g().
+  const margin = Math.max(0.001, guard.magnitude * 1e-4);
+  lines.push(`float ${result} = ${a};`);
+  lines.push(`vec3 gap_${result} = max(vec3(${guard.min.map(g)}) - ${p}, ${p} - vec3(${guard.max.map(g)}));`);
+  lines.push(`if (all(lessThanEqual(gap_${result}, vec3(max(0.0, ${threshold}) * ${g(guard.scale * 1.001)} + ${g(margin)})))) {`);
+  lines.push(...body, `  ${result} = ${combine};`, '}');
+  return result;
 }
 
 /** Emit a child node as a standalone GLSL function, returns the function name */
@@ -401,15 +387,21 @@ function emitGlyphHelper(
   // glyph edge at every SDF call site can stall browser shader compilation.
   if (segs.length > 4) {
     const edges = segs.map(s => `vec4(${g(s.x0)}, ${g(s.y0)}, ${g(s.x1)}, ${g(s.y1)})`);
-    body.push(`const vec4 lines[${edges.length}] = vec4[](${edges.join(',')});`);
+    // GLSL ES 1.00 supports local arrays but not array constructors.
+    body.push(`vec4 lines[${edges.length}];`);
+    edges.forEach((edge, i) => body.push(`lines[${i}] = ${edge};`));
     body.push(`for (int i = 0; i < ${edges.length}; ++i) glyph_accLine(q, lines[i].xy, lines[i].zw, minD, w);`);
   } else for (const s of segs) {
     body.push(`glyph_accLine(q, vec2(${g(s.x0)}, ${g(s.y0)}), vec2(${g(s.x1)}, ${g(s.y1)}), minD, w);`);
   }
   if (bezs.length > 1) {
-    const curves = bezs.map(b => `mat3x2(${[b.x0,b.y0,b.x1,b.y1,b.x2,b.y2].map(g).join(',')})`);
-    body.push(`const mat3x2 curves[${curves.length}] = mat3x2[](${curves.join(',')});`);
-    body.push(`for (int i = 0; i < ${curves.length}; ++i) glyph_accBez(q, curves[i][0], curves[i][1], curves[i][2], minD, w);`);
+    body.push(`vec2 curves[${3 * bezs.length}];`);
+    bezs.forEach((b, i) => {
+      body.push(`curves[${3*i}] = vec2(${g(b.x0)}, ${g(b.y0)});`);
+      body.push(`curves[${3*i+1}] = vec2(${g(b.x1)}, ${g(b.y1)});`);
+      body.push(`curves[${3*i+2}] = vec2(${g(b.x2)}, ${g(b.y2)});`);
+    });
+    body.push(`for (int i = 0; i < ${bezs.length}; ++i) glyph_accBez(q, curves[3*i], curves[3*i+1], curves[3*i+2], minD, w);`);
   } else for (const b of bezs) {
     body.push(
       `glyph_accBez(q, vec2(${g(b.x0)}, ${g(b.y0)}), vec2(${g(b.x1)}, ${g(b.y1)}), vec2(${g(b.x2)}, ${g(b.y2)}), minD, w);`,
@@ -435,7 +427,15 @@ function emitProfileDistanceHelper(profile: Extract<SDFNode, { kind: 'extrude' }
   const loopBulges = [profile.bulges, ...(profile.holeBulges ?? [])];
   loops.forEach((loop, li) => {
     body.push(`float pd${li} = 1.0e30;`, `float pw${li} = 0.0;`);
-    loop.forEach((a, i) => {
+    // Keep large straight-sided branches compact. Inlining every edge at
+    // every ray-march call site can dominate shader compilation time.
+    if (!ignoreAxisEdges && loop.length >= 24 && !loopBulges[li]?.some(Boolean)) {
+      body.push(`vec2 points${li}[${loop.length + 1}];`);
+      [...loop, loop[0]].forEach(([x, y], i) => {
+        body.push(`points${li}[${i}] = vec2(${g(x)}, ${g(y)});`);
+      });
+      body.push(`for (int i = 0; i < ${loop.length}; ++i) glyph_accLine(q, points${li}[i], points${li}[i+1], pd${li}, pw${li});`);
+    } else loop.forEach((a, i) => {
       const b = loop[(i + 1) % loop.length];
       const bulge = loopBulges[li]?.[i] || 0;
       if (bulge) {
@@ -580,42 +580,30 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
       return result;
     }
     case 'union': {
-      const hasBBox = emitBBoxEarlyOut(node, pVar, result, lines);
+      if (node.k <= SDF_PARAM_EPSILON) return emitSharpBoolean(node, pVar, result, lines);
       const a = emitNode(node.a, pVar, lines);
       const b = emitNode(node.b, pVar, lines);
-      if (node.k > SDF_PARAM_EPSILON) {
-        lines.push(`float h_${result} = clamp(0.5 + 0.5 * (${b} - ${a}) / ${up(node.k)}, 0.0, 1.0);`);
-        lines.push(`${hasBBox ? '' : 'float '}${result} = mix(${b}, ${a}, h_${result}) - ${up(node.k)} * h_${result} * (1.0 - h_${result});`);
-      } else {
-        lines.push(`${hasBBox ? '' : 'float '}${result} = min(${a}, ${b});`);
-      }
-      if (hasBBox) lines.push(`}`);
+      lines.push(`float h_${result} = clamp(0.5 + 0.5 * (${b} - ${a}) / ${up(node.k)}, 0.0, 1.0);`);
+      lines.push(`float ${result} = mix(${b}, ${a}, h_${result}) - ${up(node.k)} * h_${result} * (1.0 - h_${result});`);
       return result;
     }
     case 'subtract': {
-      const hasBBox = emitBBoxEarlyOut(node, pVar, result, lines);
+      if (node.k <= SDF_PARAM_EPSILON) return emitSharpBoolean(node, pVar, result, lines);
       const a = emitNode(node.a, pVar, lines);
       const b = emitNode(node.b, pVar, lines);
-      if (node.k > SDF_PARAM_EPSILON) {
-        lines.push(`float h_${result} = clamp(0.5 - 0.5 * (${a} + ${b}) / ${up(node.k)}, 0.0, 1.0);`);
-        lines.push(`${hasBBox ? '' : 'float '}${result} = mix(${a}, -${b}, h_${result}) + ${up(node.k)} * h_${result} * (1.0 - h_${result});`);
-      } else {
-        lines.push(`${hasBBox ? '' : 'float '}${result} = max(${a}, -${b});`);
-      }
-      if (hasBBox) lines.push(`}`);
+      lines.push(`float h_${result} = clamp(0.5 - 0.5 * (${a} + ${b}) / ${up(node.k)}, 0.0, 1.0);`);
+      lines.push(`float ${result} = mix(${a}, -${b}, h_${result}) + ${up(node.k)} * h_${result} * (1.0 - h_${result});`);
       return result;
     }
     case 'intersect': {
-      const hasBBox = emitBBoxEarlyOut(node, pVar, result, lines);
       const a = emitNode(node.a, pVar, lines);
       const b = emitNode(node.b, pVar, lines);
       if (node.k > SDF_PARAM_EPSILON) {
         lines.push(`float h_${result} = clamp(0.5 - 0.5 * (${b} - ${a}) / ${up(node.k)}, 0.0, 1.0);`);
-        lines.push(`${hasBBox ? '' : 'float '}${result} = mix(${b}, ${a}, h_${result}) + ${up(node.k)} * h_${result} * (1.0 - h_${result});`);
+        lines.push(`float ${result} = mix(${b}, ${a}, h_${result}) + ${up(node.k)} * h_${result} * (1.0 - h_${result});`);
       } else {
-        lines.push(`${hasBBox ? '' : 'float '}${result} = max(${a}, ${b});`);
+        lines.push(`float ${result} = max(${a}, ${b});`);
       }
-      if (hasBBox) lines.push(`}`);
       return result;
     }
     case 'hull': {
