@@ -48,8 +48,10 @@ test('Save updates the chosen file, preserves newer edits and detects external c
   await edit(22);
   await expect(save).toBeEnabled();
   await page.keyboard.press('Control+s');
-  await expect.poll(() => readWidth(page)).toBe(22);
+  // A File snapshot can become unreadable if the staged write commits
+  // between getFile() and text(). Read the bytes after the editor verifies them.
   await expect(save).toBeDisabled();
+  expect(await readWidth(page)).toBe(22);
 
   // The Open picker read width 22 before the user chose to save width 23.
   await edit(23);
@@ -82,7 +84,8 @@ test('Save updates the chosen file, preserves newer edits and detects external c
   await expect(width).toHaveValue('75.00');
   await edit(76);
   await save.click();
-  await expect.poll(() => readWidth(page)).toBe(76);
+  await expect(save).toBeDisabled();
+  expect(await readWidth(page)).toBe(76);
   expect(await page.evaluate(() => localStorage.getItem('savePicks'))).toBe('1');
   await expect(page.getByText('Saved locally', { exact: true })).toHaveCount(0);
   await page.reload({ waitUntil: 'domcontentloaded' });
