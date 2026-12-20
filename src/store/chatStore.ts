@@ -433,18 +433,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
 
+    // Capture before starting a provider request. If the browser cannot
+    // encode the views, keep the prompt retryable without sending it alone.
+    const engine = getEngineRef();
+    let capture = null;
+    if (state.attachViewport && engine && useModelerStore.getState().tree) {
+      try {
+        capture = engine.captureMultiView(256);
+      } catch {
+        const messages: ChatMessage[] = [...state.messages, { role: 'user', content }, {
+          role: 'assistant', parseFailed: true,
+          content: 'Could not capture the viewport. Retry or turn off “Attach viewport images”.',
+        }];
+        saveMessages(messages);
+        set({ messages, pendingProposal: null, proposalError: null });
+        return;
+      }
+    }
+
     const conversationKey = state.conversationKey;
     const requestId = ++requestSequence;
     const controller = new AbortController();
     activeRequest?.controller.abort();
     activeRequest = { id: requestId, key: conversationKey, controller };
     const isCurrent = () => activeRequest?.id === requestId && get().conversationKey === conversationKey;
-
-    // Screenshots are optional. Geometry tools operate on the source tree.
-    const engine = getEngineRef();
-    const capture = state.attachViewport && engine && useModelerStore.getState().tree
-      ? engine.captureMultiView(256)
-      : null;
 
     const images = capture?.images;
     // Prepend image description to user message so the model understands the visual context

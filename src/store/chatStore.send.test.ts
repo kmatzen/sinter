@@ -368,6 +368,21 @@ describe('chatStore.sendMessage', () => {
   });
 
   describe('viewport context', () => {
+    it('keeps the request retryable if the browser fails to encode a screenshot', async () => {
+      useModelerStore.getState().resetDocument(bentSphere(0), 'Model');
+      captureMultiView.mockImplementationOnce(() => { throw new Error('Encoding failed'); });
+      await useChatStore.getState().sendMessage('resize the ball');
+      expect(streamLLMMessage).not.toHaveBeenCalled();
+      expect(useChatStore.getState().isLoading).toBe(false);
+      expect(lastMessage()).toMatchObject({ content: expect.stringContaining('Could not capture'), parseFailed: true });
+
+      useChatStore.getState().setAttachViewport(false);
+      respondWith([replaceWith('sphere', { radius: 12 })]);
+      await useChatStore.getState().retryLast();
+      expect(streamLLMMessage).toHaveBeenCalledTimes(1);
+      expect(messages()[0].content).toBe('resize the ball');
+    });
+
     it('attaches renders and describes them when there is a model to look at', async () => {
       useModelerStore.setState({ tree: { id: 'b', kind: 'box', label: 'Box', params: { width: 1, height: 1, depth: 1 }, children: [], enabled: true } });
       captureMultiView.mockReturnValue({ images: ['data:image/webp;base64,AAA'], description: 'Model bounding box: 1 x 1 x 1 mm.' });
