@@ -782,3 +782,56 @@ describe('requestDocumentReplacement', () => {
     logged.mockRestore();
   });
 });
+
+describe('local-first autosave', () => {
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    resetStores();
+    getCurrentProvider.mockReturnValue('google');
+    getAccessToken.mockResolvedValue('token');
+    create.mockResolvedValue({ externalId: 'linked', revision: 'rev-1' });
+    update.mockResolvedValue({ revision: 'rev-2' });
+    const { useConsentStore } = await import('./consent');
+    useConsentStore.setState({ granted: true });
+    await useProjectStore.getState().save();
+  });
+
+  it('persists locally before upload and pauses on conflict', async () => {
+    const { syncDocument } = await import('./projectStore');
+    const { setLocalBackupBackendForTests } = await import('./localPersist');
+    const write = vi.fn(async () => {});
+    setLocalBackupBackendForTests({ write, read: async () => ({ current: null, previous: null }), clear: async () => {} });
+    try {
+      useModelerStore.setState({ tree: box(18) });
+      expect(await syncDocument()).toBe(true);
+      expect(write.mock.invocationCallOrder[0]).toBeLessThan(update.mock.invocationCallOrder[0]);
+      useModelerStore.setState({ tree: box(20) });
+      useProjectStore.setState({ saveConflict: true });
+      expect(await syncDocument()).toBe(false);
+      expect(update).toHaveBeenCalledTimes(1);
+    } finally { setLocalBackupBackendForTests(null); }
+  });
+
+  it('retains edits if another tab refreshes while the document changes', async () => {
+    read.mockResolvedValue({ version: 2, tree: box(12), thumbnail: null, revision: 'rev-2' });
+    const loading = useProjectStore.getState().loadProject('google', 'linked', 'Untitled', 'rev-1');
+    useModelerStore.setState({ tree: box(24) });
+    await loading;
+    expect(useModelerStore.getState().tree?.params.width).toBe(24);
+    expect(useProjectStore.getState().saveConflict).toBe(true);
+  });
+
+  it('does not upload after switching documents during the backup', async () => {
+    const { syncDocument } = await import('./projectStore');
+    const { setLocalBackupBackendForTests } = await import('./localPersist');
+    setLocalBackupBackendForTests({
+      write: async () => useProjectStore.getState().createProject(),
+      read: async () => ({ current: null, previous: null }), clear: async () => {},
+    });
+    try {
+      useModelerStore.setState({ tree: box(26) });
+      expect(await syncDocument()).toBe(false);
+      expect(update).not.toHaveBeenCalled();
+    } finally { setLocalBackupBackendForTests(null); }
+  });
+});

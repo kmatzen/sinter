@@ -35,7 +35,7 @@ export default defineConfig({
     {
       name: 'chromium',
       use: { browserName: 'chromium', launchOptions: localChromium },
-      testIgnore: [/viewport-golden\.spec\.ts/, /mobile\.spec\.ts/, /cross-browser\.spec\.ts/, /ios-webkit-smoke\.spec\.ts/],
+      testIgnore: [/(viewport|editor)-golden\.spec\.ts/, /mobile\.spec\.ts/, /cross-browser\.spec\.ts/, /ios-webkit-smoke\.spec\.ts/],
     },
     {
       /*
@@ -78,7 +78,7 @@ export default defineConfig({
       // are portable. Only CPU-architecture arithmetic differences remain,
       // which the per-pixel threshold in the spec absorbs.
       name: 'golden',
-      testMatch: /viewport-golden\.spec\.ts/,
+      testMatch: /(viewport|editor)-golden\.spec\.ts/,
       // Reference images are not platform-scoped, because pinning SwiftShader
       // is what makes them portable. Playwright's default template appends the
       // OS name, which would leave CI with no image to compare against and each
@@ -94,6 +94,8 @@ export default defineConfig({
             // real GPU is available, which is exactly the case on a developer
             // machine.
             '--enable-unsafe-swiftshader',
+            // Headless Linux runners can default to RGB subpixel antialiasing.
+            '--disable-lcd-text',
             '--disable-gpu',
           ],
         },

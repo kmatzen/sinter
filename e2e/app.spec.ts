@@ -246,7 +246,7 @@ test.describe('Modeler: Node operations', () => {
     await addShape(page, 'Box');
     await page.locator(`text=50\u00d730\u00d750`).click();
     await addOp(page, 'Subtract');
-    await expect(page.locator('text=needs shape')).toBeVisible();
+    await expect(page.getByTestId('node-tree').getByText('Needs cutter', { exact: true })).toBeVisible();
   });
 });
 

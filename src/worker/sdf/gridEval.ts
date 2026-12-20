@@ -3,10 +3,9 @@ import { evaluateInterval } from './interval';
 import type { SDFNode, BBox } from './types';
 
 /**
- * Octree-accelerated grid evaluation.  Evaluates the SDF at the center
- * of each octree cell; if |sdf| > cell diagonal the entire region is
- * uniform (fully inside or outside) and all voxels are filled with
- * that value without further evaluation.  Only cells near the surface
+ * Octree-accelerated grid evaluation.  An interval excluding zero proves
+ * the entire cell is inside or outside. Only then do we sample the center
+ * and use that value to fill the block.  Only cells near the surface
  * are recursively subdivided down to individual voxels.
  */
 export function evaluateCPUWithProgress(
@@ -91,11 +90,6 @@ export function evaluateCPUWithProgress(
       return;
     }
 
-    // Evaluate SDF at the center of this block
-    const cx = x0 + size * 0.5, cy = y0 + size * 0.5, cz = z0 + size * 0.5;
-    const wx = cx * dx + bbox.min[0], wy = cy * dy + bbox.min[1], wz = cz * dz + bbox.min[2];
-    const val = evaluateSDF(root, [wx, wy, wz]);
-
     // Whether this block is uniform is decided by an interval enclosure of the
     // field over the block, not by comparing the centre sample against the
     // block diagonal.  The latter is only valid when the field never
@@ -109,6 +103,10 @@ export function evaluateCPUWithProgress(
     const enclosure = evaluateInterval(root, cell);
     if (enclosure.lo > 0 || enclosure.hi < 0) {
       // Provably no surface in this block — fill it and stop descending.
+      // A subdivided block never uses a center sample.
+      const cx = x0 + size * 0.5, cy = y0 + size * 0.5, cz = z0 + size * 0.5;
+      const wx = cx * dx + bbox.min[0], wy = cy * dy + bbox.min[1], wz = cz * dz + bbox.min[2];
+      const val = evaluateSDF(root, [wx, wy, wz]);
       fillBlock(x0, y0, z0, size, val);
       reportProgress();
       return;
@@ -116,28 +114,6 @@ export function evaluateCPUWithProgress(
 
     // Subdivide into 8 children
     const half = size >> 1;
-    if (half === 0) {
-      // Can't subdivide further — evaluate remaining voxels directly
-      const x1 = Math.min(x0 + size, res);
-      const y1 = Math.min(y0 + size, res);
-      const z1 = Math.min(z0 + size, zHi);
-      for (let z = Math.max(z0, zLo); z < z1; z++) {
-        for (let y = y0; y < y1; y++) {
-          for (let x = x0; x < x1; x++) {
-            grid[z * r2 + y * res + x] = evaluateSDF(root, [
-              bbox.min[0] + (x + 0.5) * dx,
-              bbox.min[1] + (y + 0.5) * dy,
-              bbox.min[2] + (z + 0.5) * dz,
-            ]);
-            evaluated++;
-          }
-        }
-      }
-      markVoxelRange(x0, y0, z0, size);
-      reportProgress();
-      return;
-    }
-
     subdivide(x0, y0, z0, half);
     subdivide(x0 + half, y0, z0, half);
     subdivide(x0, y0 + half, z0, half);

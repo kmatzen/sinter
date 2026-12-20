@@ -1,9 +1,9 @@
 import { useRef, useState } from 'react';
-import { NODE_LABELS, NODE_DEFAULTS } from '../../types/operations';
+import { NODE_KINDS, NODE_LABELS, NODE_DEFAULTS } from '../../types/operations';
 import type { SDFNodeUI } from '../../types/operations';
 import { PRESET_CATEGORIES, formatSize } from './presets';
 import { useModelerStore } from '../../store/modelerStore';
-import { Box, Circle, Cylinder, Donut, Cone, Pill, Egg, Merge, Minus, Combine, Shell, Expand, CircleDot, FlipHorizontal, Scissors, RotateCcw, Scaling, Move, Repeat, CircleDashed, GripVertical, Download, Upload, Save, Trash2, Pencil } from 'lucide-react';
+import { Box, Circle, Cylinder, Donut, Cone, Pill, Egg, Merge, Minus, Combine, Shell, Expand, CircleDot, FlipHorizontal, Scissors, RotateCcw, Scaling, Move, Repeat, CircleDashed, GripVertical, Download, Upload, Save, Trash2, Pencil, Type, Star, Hexagon } from 'lucide-react';
 import type { ReactNode } from 'react';
 import {
   COMPONENT_FILE_EXTENSION, componentParameters, createPersonalComponent, deletePersonalComponent, exportComponent,
@@ -14,6 +14,8 @@ import {
 const ICONS: Record<string, ReactNode> = {
   box: <Box size={14} />, sphere: <Circle size={14} />, cylinder: <Cylinder size={14} />,
   torus: <Donut size={14} />, cone: <Cone size={14} />, capsule: <Pill size={14} />, ellipsoid: <Egg size={14} />,
+  star: <Star size={14} />, polygon: <Hexagon size={14} />,
+  text: <Type size={14} />,
   extrude: <Scaling size={14} />,
   revolve: <RotateCcw size={14} />,
   union: <Merge size={13} />, subtract: <Minus size={13} />, intersect: <Combine size={13} />, hull: <Combine size={13} />,
@@ -32,9 +34,17 @@ const CAT_COLORS: Record<string, string> = {
   transforms: '#5b9ee8',
 };
 
+const profileTiles = [
+  { kind: 'star', label: 'Star', params: { points: 5, outer: 20, inner: 10, depth: 5 } },
+  { kind: 'polygon', label: 'Hexagon', params: { sides: 6, radius: 20, depth: 5 } },
+];
+
 function simpleNodeData(kind: string): string {
+  const tile = profileTiles.find(item => item.kind === kind);
+  if (tile) return JSON.stringify(tile);
   return JSON.stringify({
     kind, label: NODE_LABELS[kind] || kind, params: NODE_DEFAULTS[kind] || {},
+    ...(kind === 'text' ? { data: { font: 'Helvetiker', text: 'Text' } } : {}),
     ...(kind === 'extrude' ? { data: { profile: JSON.stringify({ outer: [[-20, -15], [20, -15], [20, 15], [-20, 15]], holes: [] }) } } : {}),
     ...(kind === 'revolve' ? { data: { profile: JSON.stringify({ outer: [[0, -15], [12, -15], [18, -8], [18, 8], [12, 15], [0, 15]], holes: [] }) } } : {}),
   });
@@ -46,6 +56,7 @@ function presetNodeData(builder: () => SDFNodeUI): string {
 
 /** Compact draggable shape tile — icon-forward with label below */
 function ShapeTile({ kind, color }: { kind: string; color: string }) {
+  const label = NODE_LABELS[kind] ?? profileTiles.find(item => item.kind === kind)?.label;
   const addNodeFromData = useModelerStore((s) => s.addNodeFromData);
   const selectedId = useModelerStore((s) => s.selectedNodeId);
   return (
@@ -57,16 +68,16 @@ function ShapeTile({ kind, color }: { kind: string; color: string }) {
         e.dataTransfer.effectAllowed = 'copy';
       }}
       onClick={() => addNodeFromData(selectedId, JSON.parse(simpleNodeData(kind)))}
-      aria-label={`Add ${NODE_LABELS[kind]}`}
-      className="flex flex-col items-center justify-center gap-0.5 w-[56px] h-[48px] rounded cursor-grab active:cursor-grabbing select-none transition-colors"
+      aria-label={`Add ${label}`}
+      className="flex flex-col items-center justify-center gap-0.5 min-w-0 min-h-[50px] px-1 rounded cursor-grab active:cursor-grabbing select-none transition-colors"
       style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-subtle)' }}
       onMouseEnter={(e) => { e.currentTarget.style.borderColor = color; e.currentTarget.style.background = 'var(--bg-elevated)'; }}
       onMouseLeave={(e) => { e.currentTarget.style.borderColor = 'var(--border-subtle)'; e.currentTarget.style.background = 'var(--bg-surface)'; }}
-      title={`Add ${NODE_LABELS[kind]}`}
+      title={`Add ${label}`}
     >
       <span style={{ color }}>{ICONS[kind]}</span>
-      <span className="text-[9px] leading-none" style={{ color: 'var(--text-muted)' }}>
-        {NODE_LABELS[kind]}
+      <span className="text-[11px] leading-tight" style={{ color: 'var(--text-primary)' }}>
+        {label}
       </span>
     </button>
   );
@@ -229,8 +240,8 @@ export function PartsPalette() {
       {/* Content */}
       <div className="p-2 overflow-y-auto" style={{ maxHeight: '220px' }}>
         {tab === 'shapes' && (
-          <div className="flex flex-wrap gap-1 justify-center">
-            {(['box', 'sphere', 'cylinder', 'torus', 'cone', 'capsule', 'ellipsoid'] as const).map((kind) => (
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(68px,1fr))] gap-1">
+            {[...NODE_KINDS.primitives, ...profileTiles.map(tile => tile.kind)].map((kind) => (
               <ShapeTile key={kind} kind={kind} color={CAT_COLORS.shapes} />
             ))}
           </div>
@@ -240,21 +251,21 @@ export function PartsPalette() {
           <div>
             <SectionHeader>Booleans</SectionHeader>
             <div className="flex flex-wrap gap-1">
-              {(['union', 'subtract', 'intersect'] as const).map((kind) => (
+              {NODE_KINDS.booleans.map((kind) => (
                 <OpPill key={kind} kind={kind} color={CAT_COLORS.booleans} />
               ))}
             </div>
 
             <SectionHeader>Modifiers</SectionHeader>
             <div className="flex flex-wrap gap-1">
-              {(['shell', 'offset', 'round', 'chamfer', 'mirror', 'halfSpace'] as const).map((kind) => (
+              {NODE_KINDS.modifiers.map((kind) => (
                 <OpPill key={kind} kind={kind} color={CAT_COLORS.modifiers} />
               ))}
             </div>
 
             <SectionHeader>Patterns & Transforms</SectionHeader>
             <div className="flex flex-wrap gap-1">
-              {(['linearPattern', 'circularPattern', 'translate', 'rotate', 'scale'] as const).map((kind) => (
+              {[...NODE_KINDS.patterns, ...NODE_KINDS.transforms].map((kind) => (
                 <OpPill key={kind} kind={kind} color={CAT_COLORS.transforms} />
               ))}
             </div>

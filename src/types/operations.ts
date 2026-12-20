@@ -26,7 +26,7 @@ export const NODE_KINDS = {
   // children — but it is deliberately not in this list, which drives the
   // palette. There is no useful default mesh to drag in; one only exists once a
   // file has been imported, so it arrives through the importer instead.
-  primitives: ['box', 'sphere', 'cylinder', 'torus', 'cone', 'capsule', 'ellipsoid', 'extrude', 'revolve'] as const,
+  primitives: ['box', 'sphere', 'cylinder', 'torus', 'cone', 'capsule', 'ellipsoid', 'extrude', 'revolve', 'text'] as const,
   booleans: ['union', 'subtract', 'intersect', 'hull'] as const,
   modifiers: ['shell', 'offset', 'round', 'chamfer', 'draft', 'twist', 'bend', 'mirror', 'halfSpace'] as const,
   patterns: ['linearPattern', 'circularPattern'] as const,
@@ -106,7 +106,7 @@ export const NODE_DEFAULTS: Record<string, Record<string, number>> = {
 
 // How many children each kind expects
 export function expectedChildren(kind: string): number {
-  if (kind === 'mesh' || kind === 'text') return 0;
+  if (kind === 'mesh') return 0;
   if (NODE_KINDS.primitives.includes(kind as any)) return 0;
   if (NODE_KINDS.booleans.includes(kind as any)) return 2;
   return 1; // modifiers, transforms, patterns wrap one child

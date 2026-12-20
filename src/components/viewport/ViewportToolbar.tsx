@@ -147,6 +147,7 @@ export function ViewportToolbar({ engine, topToolbarRef }: { engine: ThreeEngine
   const toggleDimensions = useViewportStore((s) => s.toggleDimensions);
   const measurementMode = useViewportStore((s) => s.measurementMode);
   const toggleMeasurementMode = useViewportStore((s) => s.toggleMeasurementMode);
+  const previewQuality = useViewportStore(s => s.previewQuality);
   const projection = useViewportStore((s) => s.projection);
   const setProjection = useViewportStore((s) => s.setProjection);
   const namedViews = useViewportStore((s) => s.namedViews);
@@ -266,6 +267,14 @@ export function ViewportToolbar({ engine, topToolbarRef }: { engine: ThreeEngine
             <option value="left">Left</option>
             <option value="top">Top</option>
             <option value="bottom">Bottom</option>
+          </select>
+          <select aria-label="Preview quality" title="Viewport quality only. Export resolution stays unchanged."
+            className="max-w-20 rounded px-1 py-1 text-[11px] tap-h"
+            style={{ background: 'var(--bg-elevated)', color: 'var(--text-primary)' }}
+            value={previewQuality} onChange={event => useViewportStore.setState({ previewQuality: event.target.value as typeof previewQuality })}>
+            <option value="auto">Auto</option>
+            <option value="draft">Draft</option>
+            <option value="full">Full</option>
           </select>
           <span className="hidden sm:contents"><SmallBtn onClick={() => engine?.zoomToFit()} title="Frame all">A</SmallBtn>
           <SmallBtn onClick={() => engine?.frameSelection()} title="Frame selection">S</SmallBtn>

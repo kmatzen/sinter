@@ -1,3 +1,4 @@
+import { saveToLocal, startLocalAutoSave, stopLocalAutoSave } from './localPersist';
 import { create } from 'zustand';
 import { useModelerStore } from './modelerStore';
 import { useAuthStore, getCurrentProvider } from './authStore';
@@ -45,7 +46,7 @@ interface ProjectState {
 
   setProjectId: (id: string | null, provider?: ProviderName | null) => void;
   save: () => Promise<boolean>;
-  loadProject: (provider: ProviderName, externalId: string, name: string) => Promise<void>;
+  loadProject: (provider: ProviderName, externalId: string, name: string, refreshRevision?: string) => Promise<void>;
   loadLocalDocument: (name: string, tree: unknown, parameters?: NamedParameter[], views?: NamedProjectView[], measurements?: PinnedMeasurement[], units?: UnitPreferences, components?: ReusableComponent[], configurations?: NamedConfiguration[], activeConfigurationId?: string | null) => void;
   createProject: () => void;
   toggleShare: () => Promise<void>;
@@ -289,7 +290,7 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
     return get().save();
   },
 
-  loadProject: async (provider, externalId, name) => {
+  loadProject: async (provider, externalId, name, refreshRevision) => {
     useChatStore.getState().stopGeneration();
     const generation = ++nextGeneration;
     set({ generation, saving: false, saveError: null, saveConflict: false });
@@ -311,6 +312,10 @@ export const useProjectStore = create<ProjectState>((set, get) => ({
 
     if (get().generation !== generation || authIdentity() !== identity) return;
 
+    if (refreshRevision && (get().revision !== refreshRevision || get().saving || isCloudDirty())) {
+      set({ saveConflict: true, saveError: 'Local edits arrived during refresh. Reload or save a copy.' });
+      return;
+    }
     const activeConfiguration = body.configurations.find((item) => item.id === body.activeConfigurationId);
     useModelerStore.getState().resetDocument(body.tree, name || 'Untitled', parametersForConfiguration(body.parameters, activeConfiguration));
     useConfigurationStore.getState().reset(body.configurations, body.activeConfigurationId, body.parameters);
@@ -546,6 +551,16 @@ if (editChannel) {
     if (!notice || notice.account !== accountKey(notice.provider)) return;
     if (state.provider === notice.provider && state.projectId === notice.externalId &&
         state.revision && notice.revision !== state.revision) {
+      if (!state.saving && !state.saveConflict && !isCloudDirty()) {
+        void state.loadProject(notice.provider, notice.externalId, state.remoteName, state.revision).catch(() => {
+          const current = useProjectStore.getState();
+          if (current.projectId === notice.externalId && current.provider === notice.provider &&
+              current.revision === state.revision && notice.account === accountKey(notice.provider)) {
+            useProjectStore.setState({ saveConflict: true, saveError: 'Remote refresh failed. Reload or save a copy.' });
+          }
+        });
+        return;
+      }
       useProjectStore.setState({
         saveConflict: true,
         saveError: 'This project was saved in another tab. Reload it or save your work as a copy.',
@@ -574,22 +589,49 @@ export async function loadThumbnail(provider: ProviderName, externalId: string):
   return getThumbnail(thumbnailKey(provider, externalId));
 }
 
-// Auto-save: every 30 seconds, save if dirty.
+// Autosave never creates a cloud project or overwrites a conflicting revision.
+// The dirty document is the queue. Re-check its identity after every local write.
 let autoSaveInterval: ReturnType<typeof setInterval> | null = null;
+let savedLocally: { generation: number; hash: string; identity: string } | null = null;
+
+export async function persistDocument() {
+  const { generation, projectId } = useProjectStore.getState();
+  const snapshot = projectId ? { generation, hash: bodyHash(), identity: authIdentity() } : null;
+  const local = await saveToLocal();
+  if (local && snapshot && useProjectStore.getState().generation === generation &&
+      snapshot.hash === bodyHash() && snapshot.identity === authIdentity()) savedLocally = snapshot;
+  return local;
+}
+
+export async function syncDocument() {
+  const state = useProjectStore.getState();
+  if (!state.projectId || state.saving || state.saveConflict || !state.revision ||
+      state.provider !== getCurrentProvider() || navigator.onLine === false || !isCloudDirty()) return false;
+  const hash = bodyHash();
+  const identity = authIdentity();
+  if (savedLocally?.generation !== state.generation || savedLocally.hash !== hash ||
+      savedLocally.identity !== identity) {
+    if (!await persistDocument()) return false;
+  }
+  const latest = useProjectStore.getState();
+  if (latest.generation !== state.generation || latest.revision !== state.revision ||
+      latest.saveConflict || latest.saving || authIdentity() !== identity || hash !== bodyHash()) return false;
+  return latest.save();
+}
+
+function retrySync() { void syncDocument(); }
 
 export function startAutoSave() {
   if (autoSaveInterval) return;
-  autoSaveInterval = setInterval(() => {
-    const { projectId } = useProjectStore.getState();
-    if (projectId && isCloudDirty()) {
-      void useProjectStore.getState().save();
-    }
-  }, 30000);
+  void startLocalAutoSave(persistDocument);
+  window.addEventListener('online', retrySync);
+  autoSaveInterval = setInterval(retrySync, 30_000);
 }
 
 export function stopAutoSave() {
-  if (autoSaveInterval) {
-    clearInterval(autoSaveInterval);
-    autoSaveInterval = null;
-  }
+  stopLocalAutoSave();
+  window.removeEventListener('online', retrySync);
+  if (autoSaveInterval) clearInterval(autoSaveInterval);
+  autoSaveInterval = null;
+  savedLocally = null;
 }

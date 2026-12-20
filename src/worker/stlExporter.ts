@@ -40,11 +40,18 @@ export function exportBinarySTL(mesh: MeshData): ArrayBuffer {
     view.setFloat32(offset, ny, true); offset += 4;
     view.setFloat32(offset, nz, true); offset += 4;
 
-    for (const idx of [i0, i1, i2]) {
-      view.setFloat32(offset, positions[idx * 3], true); offset += 4;
-      view.setFloat32(offset, positions[idx * 3 + 1], true); offset += 4;
-      view.setFloat32(offset, positions[idx * 3 + 2], true); offset += 4;
-    }
+    // Reuse the coordinates loaded for the face normal. A temporary array
+    // and iterator per triangle are particularly costly on large exports.
+    view.setFloat32(offset, ax, true);
+    view.setFloat32(offset + 4, ay, true);
+    view.setFloat32(offset + 8, az, true);
+    view.setFloat32(offset + 12, bx, true);
+    view.setFloat32(offset + 16, by, true);
+    view.setFloat32(offset + 20, bz, true);
+    view.setFloat32(offset + 24, cx, true);
+    view.setFloat32(offset + 28, cy, true);
+    view.setFloat32(offset + 32, cz, true);
+    offset += 36;
 
     view.setUint16(offset, 0, true); offset += 2;
   }

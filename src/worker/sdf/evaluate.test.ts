@@ -417,6 +417,19 @@ describe('evaluateSDF', () => {
       expect(evaluateSDF(text, [1000, 0, 0])).toBeGreaterThan(0);
     });
 
+    it('uses the curve for winding even between the former chord samples', () => {
+      const text: SDFNode = {
+        kind: 'text', text: 'arch', size: 8, depth: 2, font: 'test',
+        glyphWidth: 8, glyphAscent: 8, glyphDescent: 0,
+        glyphBeziers: [{ type: 'Q', x0: 0, y0: 0, x1: 4, y1: 8, x2: 8, y2: 0 }],
+        glyphSegments: [{ type: 'L', x0: 8, y0: 0, x1: 0, y1: 0 }],
+      };
+      // At glyph x=1 the curve reaches y=1.75 and the old chord reached 1.5.
+      expect(evaluateSDF(text, [-3, 4 - 1.65, 0])).toBeLessThan(0);
+      expect(evaluateSDF(text, [-3, 4 - 1.80, 0])).toBeGreaterThan(0);
+      expect(evaluateSDF(text, [0, 0, 0])).toBeCloseTo(0);
+    });
+
     it('evaluates a glyph contour built from quadratic beziers', () => {
       const text: SDFNode = {
         kind: 'text', text: 'O', size: 10, depth: 4, font: 'sans',

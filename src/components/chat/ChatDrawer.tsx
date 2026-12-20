@@ -126,6 +126,15 @@ export function ChatDrawer() {
             <div className="mt-1" style={{ color: 'var(--text-muted)' }}>
               {pendingProposal.affectedNodeIds.length} affected node{pendingProposal.affectedNodeIds.length === 1 ? '' : 's'}
             </div>
+            {pendingProposal.source && (
+              <details className="mt-2 text-xs">
+                <summary className="cursor-pointer">Proposal sources · {pendingProposal.source.model}</summary>
+                <p>Model tree · {pendingProposal.source.selection.length} selected · {pendingProposal.source.images} images</p>
+                {pendingProposal.source.tools.map((tool, index) => <div key={index}>
+                  {tool.action}<pre className="max-h-32 overflow-auto whitespace-pre-wrap break-all">{tool.result}</pre>
+                </div>)}
+              </details>
+            )}
             {proposalError && <div role="alert" className="mt-2" style={{ color: 'var(--accent-red)' }}>{proposalError}</div>}
             <div className="flex gap-2 mt-3">
               <button onClick={applyProposal} className="px-2 py-1 rounded" style={{ background: 'var(--accent)', color: 'var(--bg-deep)' }}>Apply</button>

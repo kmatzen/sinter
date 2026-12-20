@@ -20,8 +20,9 @@ import type { SDFNode, Vec3 } from '../src/worker/sdf/types';
  */
 
 /** Bake the uniform array into the source, the way generateGLSL does. */
-function bakedShader(root: SDFNode): { src: string; textures: { name: string; width: number; height: number; data: number[]; channels: number }[] } {
-  const r = generateSDFFunction(root);
+function bakedShader(root: SDFNode, cold = false): { src: string; textures: { name: string; width: number; height: number; data: number[]; channels: number }[] } {
+  const r = generateSDFFunction(root, cold ? { hotSourceIds: [] } : undefined);
+  if (cold) expect(r.glsl).toContain('gap_');
   let src = r.glsl;
   for (let i = r.paramCount - 1; i >= 0; i--) {
     const v = r.paramValues[i] ?? 0;
@@ -119,7 +120,23 @@ const MESH_BOX: SDFNode = (() => {
   return { kind: 'mesh', field: bakeMeshField(positions, 32) };
 })();
 
-const CASES: [string, SDFNode][] = [
+const profilePart: SDFNode = {
+  kind: 'transform', tx: 14, ty: 0, tz: 0, rx: 0, ry: 0, rz: 24, sx: 1.5, sy: 1, sz: 1,
+  child: { kind: 'extrude', depth: 8, profile: {
+    outer: Array.from({ length: 24 }, (_, i) => [6 * Math.cos(i * Math.PI / 12), 6 * Math.sin(i * Math.PI / 12)]),
+    holes: [],
+  } },
+};
+
+const CASES: [string, SDFNode, boolean?][] = [
+  ['spatially grouped profiles', Array.from({ length: 8 }, (_, i): SDFNode => ({
+    kind: 'transform', tx: (i * 3 % 8 - 3.5) * 5, ty: 0, tz: 0, rx: 0, ry: 0, rz: i * 15,
+    sx: 1, sy: 1.25, sz: 1, child: { kind: 'extrude', depth: 4, profile: {
+      outer: [[-2,0],[-1,-2],[1,-2],[2,0],[1,2],[-1,2]], holes: [],
+    } },
+  })).reduce((a, b): SDFNode => ({ kind: 'union', k: 0, a, b })), true],
+  ['pruned union', { kind: 'union', a: { kind: 'sphere', radius: 12 }, b: profilePart, k: 0 }, true],
+  ['pruned cutter', { kind: 'subtract', a: { kind: 'box', size: [36, 20, 10] }, b: profilePart, k: 0 }, true],
   ['box', { kind: 'box', size: [30, 20, 40] }],
   ['sphere', { kind: 'sphere', radius: 14 }],
   ['cylinder', { kind: 'cylinder', radius: 10, height: 25 }],
@@ -201,11 +218,11 @@ const RES = 32;
 const SLICES = [0.2, 0.5, 0.8];
 
 test.describe('CPU and GPU evaluators agree', () => {
-  for (const [name, tree] of CASES) {
+  for (const [name, tree, cold] of CASES) {
     test(name, async ({ page }) => {
       await page.goto('/');
       const bb = computeBounds(tree);
-      const compiled = bakedShader(tree);
+      const compiled = bakedShader(tree, cold);
       const src = FRAG(compiled.src);
 
       const gpu = await page.evaluate(

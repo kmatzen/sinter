@@ -62,6 +62,7 @@ interface ViewportState {
   setGizmoPivot: (mode: GizmoPivotMode) => void;
   customPivot: [number, number, number];
   setCustomPivot: (pivot: [number, number, number]) => void;
+  previewQuality: 'auto' | 'draft' | 'full';
   dragging: boolean;
   setDragging: (v: boolean) => void;
   snapEnabled: boolean;
@@ -170,6 +171,7 @@ export const useViewportStore = create<ViewportState>((set) => ({
     try { localStorage.setItem(CUSTOM_PIVOT_KEY, JSON.stringify(customPivot)); } catch { /* preference persistence is best effort */ }
     return { customPivot };
   }),
+  previewQuality: 'auto',
   dragging: false,
   setDragging: (v) => set({ dragging: v }),
   snapEnabled: false,

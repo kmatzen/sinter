@@ -1,3 +1,5 @@
+import { unionPlan, type Branch } from './bvh';
+import { cannotImprove } from './pruning';
 import type { SDFNode, Vec3 } from './types';
 import { hasGlyphOutlines, SDF_PARAM_EPSILON } from './types';
 import { sampleMeshField } from './meshField';
@@ -82,6 +84,27 @@ function inverseRotation(node: Extract<SDFNode, { kind: 'transform' }>): Float64
   return m;
 }
 
+// Outside a group's box the largest axis gap lower-bounds every member's
+// scaled field. Inside, a negative value is possible, so always descend.
+function lowerBound(group: Branch, x: number, y: number, z: number): number {
+  const { min, max, magnitude, scale } = group.box;
+  const gap = Math.max(min[0] - x, x - max[0], min[1] - y, y - max[1], min[2] - z, z - max[2]) - magnitude * 1e-10;
+  return gap > 0 ? gap / scale : -Infinity;
+}
+
+function visit(group: Branch, x: number, y: number, z: number, best: number): number {
+  if ('parts' in group) {
+    for (const part of group.parts) best = Math.min(best, evalAt(part, x, y, z));
+    return best;
+  }
+  const { left, right } = group;
+  const a = lowerBound(left, x, y, z), b = lowerBound(right, x, y, z);
+  if (Math.min(a, b) > best) return best;
+  best = visit(a <= b ? left : right, x, y, z, best);
+  if (Math.max(a, b) > best) return best;
+  return visit(a <= b ? right : left, x, y, z, best);
+}
+
 export function evalAt(node: SDFNode, px: number, py: number, pz: number): number {
   switch (node.kind) {
     case 'box': {
@@ -157,7 +180,16 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     case 'revolve':
       return revolveDistance(node.profile, node.axis, node.angle, [px, py, pz], node.plane, node.frame);
     case 'union': {
+      if (node.k <= SDF_PARAM_EPSILON && (node.a.kind === 'union' || node.b.kind === 'union')) {
+        const plan = unionPlan(node);
+        if (plan) {
+          let best = visit(plan.root, px, py, pz, Infinity);
+          for (const part of plan.always) best = Math.min(best, evalAt(part, px, py, pz));
+          return best;
+        }
+      }
       const a = evalAt(node.a, px, py, pz);
+      if (node.k <= SDF_PARAM_EPSILON && cannotImprove(node.b, px, py, pz, a)) return a;
       const b = evalAt(node.b, px, py, pz);
       if (node.k > SDF_PARAM_EPSILON) {
         const h = Math.max(0, Math.min(1, 0.5 + 0.5 * (b - a) / node.k));
@@ -167,6 +199,7 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     }
     case 'subtract': {
       const a = evalAt(node.a, px, py, pz);
+      if (node.k <= SDF_PARAM_EPSILON && cannotImprove(node.b, px, py, pz, -a)) return a;
       const b = evalAt(node.b, px, py, pz);
       if (node.k > SDF_PARAM_EPSILON) {
         const h = Math.max(0, Math.min(1, 0.5 - 0.5 * (a + b) / node.k));
@@ -343,9 +376,16 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
           winding += windingLine(gx, gy, seg.x0, seg.y0, seg.x1, seg.y1);
         }
         for (const bez of (node.glyphBeziers || [])) {
-          const d = distToQuadBezier(gx, gy, bez.x0, bez.y0, bez.x1, bez.y1, bez.x2, bez.y2);
-          minDist = Math.min(minDist, d);
-          winding += windingBezier(gx, gy, bez.x0, bez.y0, bez.x1, bez.y1, bez.x2, bez.y2);
+          // A quadratic stays inside its control box. Distance pruning and
+          // crossing tests are independent: a distant edge may still wind.
+          const loX = Math.min(bez.x0, bez.x1, bez.x2), hiX = Math.max(bez.x0, bez.x1, bez.x2);
+          const loY = Math.min(bez.y0, bez.y1, bez.y2), hiY = Math.max(bez.y0, bez.y1, bez.y2);
+          if (gx >= loX - minDist && gx <= hiX + minDist && gy >= loY - minDist && gy <= hiY + minDist) {
+            minDist = Math.min(minDist, distToQuadBezier(gx, gy, bez.x0, bez.y0, bez.x1, bez.y1, bez.x2, bez.y2));
+          }
+          if (gy >= loY && gy <= hiY && gx <= hiX) {
+            winding += windingBezier(gx, gy, bez.x0, bez.y0, bez.x1, bez.y1, bez.x2, bez.y2);
+          }
         }
 
         const sign = winding !== 0 ? -1 : 1;
@@ -437,17 +477,25 @@ function bezierY(t: number, y0: number, y1: number, y2: number): number {
   return (1 - t) ** 2 * y0 + 2 * (1 - t) * t * y1 + t * t * y2;
 }
 
+// Cross the actual curve, using the same half-open Y convention as windingLine.
+// Rationalizing the root also handles straight segments without cancellation.
+function monotoneCrossing(px: number, py: number, x0: number, y0: number, x1: number, y1: number, x2: number, y2: number) {
+  if ((y0 <= py) === (y2 <= py)) return 0;
+  const direction = y2 > y0 ? 1 : -1;
+  const b = y1 - y0, dy = py - y0;
+  const root = Math.sqrt(Math.max(0, b * b + dy * (y0 - 2 * y1 + y2)));
+  const t = dy === 0 ? 0 : dy / (b + direction * root);
+  return bezierX(t, x0, x1, x2) > px ? direction : 0;
+}
+
 function windingBezier(px: number, py: number, x0: number, y0: number, x1: number, y1: number, x2: number, y2: number): number {
-  // Approximate winding by subdividing bezier into line segments
-  let w = 0;
-  const n = 4;
-  let prevX = x0, prevY = y0;
-  for (let i = 1; i <= n; i++) {
-    const t = i / n;
-    const nx = bezierX(t, x0, x1, x2);
-    const ny = bezierY(t, y0, y1, y2);
-    w += windingLine(px, py, prevX, prevY, nx, ny);
-    prevX = nx; prevY = ny;
+  if (y1 >= Math.min(y0, y2) && y1 <= Math.max(y0, y2)) {
+    return monotoneCrossing(px, py, x0, y0, x1, y1, x2, y2);
   }
-  return w;
+  // Split at the vertical extremum so each half crosses at most once.
+  const t = (y0 - y1) / (y0 - 2 * y1 + y2);
+  const ax = x0 + t * (x1 - x0), bx = x1 + t * (x2 - x1);
+  const x = ax + t * (bx - ax), y = y0 + t * (y1 - y0);
+  return monotoneCrossing(px, py, x0, y0, ax, y, x, y) +
+    monotoneCrossing(px, py, x, y, bx, y, x2, y2);
 }

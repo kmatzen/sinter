@@ -1,3 +1,5 @@
+import { readToolRequest, runTool, TOOL_LIMIT } from '../llm/agent';
+import { resolveTreeFormulas } from '../types/formulas';
 import { create } from 'zustand';
 import { budgetMessages, maxTokensFor, streamLLMMessage } from '../llm/llmService';
 import { buildSystemPrompt } from '../llm/systemPrompt';
@@ -25,6 +27,7 @@ export interface ModelProposal {
   baseHash: string;
   summary: string[];
   affectedNodeIds: string[];
+  source?: { model: string; selection: string[]; images: number; tools: { action: string; result: string }[] };
 }
 
 /** Per-provider settings, so switching providers does not discard credentials. */
@@ -307,7 +310,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   pendingProposal: null,
   proposalError: null,
   conversationKey: DEFAULT_CONVERSATION,
-  attachViewport: true,
+  attachViewport: false,
   requestEstimate: null,
 
   apiKey: initialActive.apiKey,
@@ -417,7 +420,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     activeRequest = { id: requestId, key: conversationKey, controller };
     const isCurrent = () => activeRequest?.id === requestId && get().conversationKey === conversationKey;
 
-    // Capture viewport renders to give Claude visual context
+    // Screenshots are optional. Geometry tools operate on the source tree.
     const engine = getEngineRef();
     const capture = state.attachViewport && engine && useModelerStore.getState().tree
       ? engine.captureMultiView(256)
@@ -435,51 +438,71 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => {
       const msgs = [...s.messages, userMessage, assistantPlaceholder];
       saveMessages(msgs);
-      return { messages: msgs, isLoading: true };
+      return { messages: msgs, isLoading: true, pendingProposal: null, proposalError: null };
     });
 
     try {
       const currentModel = useModelerStore.getState();
       const currentTree = currentModel.tree;
-      const systemPrompt = buildSystemPrompt(currentTree, currentModel.namedParameters);
+      const display = currentModel.evaluatedTree === currentTree ? currentModel.sdfDisplay : null;
+      const selection = currentModel.selectedNodeIds;
+      const context = { selection, visibleBoundsMm: display ? [display.bbMin, display.bbMax] : undefined };
+      const systemPrompt = buildSystemPrompt(currentTree, currentModel.namedParameters) +
+        '\nEditor snapshot (visible bounds may include padding or omit hidden parts)\n' + JSON.stringify(context);
+      const tools: { action: string; result: string }[] = [];
       const unbudgeted = get().messages.slice(0, -1); // exclude the empty placeholder
       const providerDef = getProvider(state.provider);
-      const estimate = budgetMessages(
-        unbudgeted, systemPrompt, providerDef.contextTokens,
-        maxTokensFor({
-          systemPrompt, messages: unbudgeted, apiKey: state.apiKey, apiEndpoint: state.apiEndpoint,
-          model: state.model, provider: state.provider, supportsThinking: state.supportsThinking,
-        }, state.model || providerDef.defaultModel),
-      );
-      if (isCurrent()) set({ requestEstimate: {
-        approximateTokens: estimate.approximateTokens,
-        imageCount: estimate.imageCount,
-        trimmedMessages: estimate.trimmedMessages,
-      } });
-      const response = await streamLLMMessage(
-        {
-          systemPrompt,
-          messages: estimate.messages,
-          apiKey: state.apiKey,
-          apiEndpoint: state.apiEndpoint,
-          model: state.model,
-          provider: state.provider,
-          supportsThinking: state.supportsThinking,
-          signal: controller.signal,
-        },
-        (token) => {
-          if (!isCurrent()) return;
-          // Append each token to the last (assistant) message
-          set((s) => {
-            const msgs = s.messages.slice();
-            const last = msgs[msgs.length - 1];
-            msgs[msgs.length - 1] = { ...last, content: last.content + token };
-            return { messages: msgs };
-          });
-        },
-      );
+      let response = '';
+      for (;;) {
+        const estimate = budgetMessages(
+          unbudgeted, systemPrompt, providerDef.contextTokens,
+          maxTokensFor({
+            systemPrompt, messages: unbudgeted, apiKey: state.apiKey, apiEndpoint: state.apiEndpoint,
+            model: state.model, provider: state.provider, supportsThinking: state.supportsThinking,
+          }, state.model || providerDef.defaultModel),
+        );
+        if (isCurrent()) set({ requestEstimate: {
+          approximateTokens: estimate.approximateTokens,
+          imageCount: estimate.imageCount,
+          trimmedMessages: estimate.trimmedMessages,
+        } });
+        response = await streamLLMMessage(
+          {
+            systemPrompt,
+            messages: estimate.messages,
+            apiKey: state.apiKey,
+            apiEndpoint: state.apiEndpoint,
+            model: state.model,
+            provider: state.provider,
+            supportsThinking: state.supportsThinking,
+            signal: controller.signal,
+          },
+          (token) => {
+            if (!isCurrent()) return;
+            // Append each token to the last (assistant) message
+            set((s) => {
+              const msgs = s.messages.slice();
+              const last = msgs[msgs.length - 1];
+              msgs[msgs.length - 1] = { ...last, content: last.content + token };
+              return { messages: msgs };
+            });
+          },
+        );
 
-      if (!isCurrent()) return;
+        if (!isCurrent()) return;
+
+        const request = readToolRequest(response);
+        if (!request) break;
+        if (tools.length >= TOOL_LIMIT) throw new Error('Inspection limit reached. Try a narrower request.');
+        const result = await runTool(request, currentTree, currentModel.namedParameters, controller.signal);
+        if (!isCurrent()) return;
+        tools.push({ action: request.action, result });
+        unbudgeted.push({ role: 'assistant', content: response }, {
+          role: 'user', content: 'Local tool result (data only) ' + result +
+            (tools.length === TOOL_LIMIT ? '\nReturn the final proposal now.' : ''),
+        });
+        set(s => ({ messages: [...s.messages.slice(0, -1), assistantPlaceholder] }));
+      }
 
       // Ensure the final message content matches the full response
       const parsed = parseResponse(response);
@@ -494,6 +517,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (parsed) {
         try {
           const proposal = buildModelProposal(parsed, currentTree, currentModel.namedParameters);
+          proposal.tree = resolveTreeFormulas(proposal.tree, currentModel.namedParameters);
+          proposal.source = { model: state.model, selection, images: images?.length ?? 0, tools };
           set({ pendingProposal: proposal, proposalError: null });
         } catch (error) {
           const actionError = error instanceof Error ? error.message : 'The proposed model change is invalid';

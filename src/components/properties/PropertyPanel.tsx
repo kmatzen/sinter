@@ -1,3 +1,4 @@
+import { textProblem, TEXT_LIMIT } from '../../worker/sdf/vectorText';
 import { useState } from 'react';
 import { effectiveNodeTransform, useModelerStore, type EffectiveNodeTransform } from '../../store/modelerStore';
 import { useTreeUiStore } from '../../store/treeUiStore';
@@ -38,7 +39,7 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
 function KindSwitcher({ kinds, current, onChange }: { kinds: string[]; current: string; onChange: (k: string) => void }) {
   return (
     <div
-      className="flex rounded-md overflow-hidden mx-2 mb-2"
+      className="grid grid-cols-[repeat(auto-fit,minmax(74px,1fr))] rounded-md overflow-hidden mx-2 mb-2"
       style={{ border: '1px solid var(--border-subtle)' }}
       role="radiogroup"
       aria-label="Node type"
@@ -48,7 +49,7 @@ function KindSwitcher({ kinds, current, onChange }: { kinds: string[]; current: 
           key={k}
           role="radio"
           aria-checked={k === current}
-          onClick={() => onChange(k)}
+          onClick={() => k !== current && onChange(k)}
           title={NODE_LABELS[k]}
           className="flex-1 text-[11px] py-1 tap-h transition-colors"
           style={{
@@ -266,7 +267,6 @@ export function PropertyContent() {
   return (
     <div className="py-2">
       <NamedParametersPanel />
-      <EffectiveTransformEditor tree={tree!} node={node} />
       {NODE_KINDS.booleans.includes(node.kind as any) && (
         <KindSwitcher kinds={[...NODE_KINDS.booleans]} current={node.kind} onChange={(k) => changeKind(node.id, k)} />
       )}
@@ -275,6 +275,7 @@ export function PropertyContent() {
       )}
       <NodeEditor node={node} onUpdate={update} onUpdateStr={updateStr} />
       <FormulaBindings key={node.id} node={node} />
+      <EffectiveTransformEditor tree={tree!} node={node} />
     </div>
   );
 }
@@ -748,22 +749,9 @@ function NodeEditor({ node, onUpdate, onUpdateStr }: { node: SDFNodeUI; onUpdate
       return (
         <>
           <SectionLabel>Content</SectionLabel>
-          <div className="px-2 mb-1">
-            <input
-              type="text"
-              value={node.data?.text || ''}
-              onChange={(e) => onUpdateStr({ text: e.target.value })}
-              onBlur={(e) => onUpdateStr({ text: e.target.value })}
-              aria-label="Text content"
-              className="w-full rounded h-7 tap-h px-2 text-[12px] focus:outline-none"
-              style={{
-                background: 'var(--bg-surface)',
-                color: 'var(--text-primary)',
-                border: '1px solid var(--border-default)',
-              }}
-              placeholder="Enter text..."
-            />
-          </div>
+          {node.data?.font === 'Helvetiker'
+            ? <TextEditor key={node.id + node.data.text} value={node.data.text} save={(text) => onUpdateStr({ text })} />
+            : <div className="px-2 text-xs">Imported lettering · {node.data?.text}</div>}
           <SectionLabel>Size</SectionLabel>
           <NumberInput label="Size" value={p.size as number} min={1} onChange={(v) => onUpdate({ size: v })} />
           <NumberInput label="Depth" value={p.depth as number} min={0.1} step={0.5} onChange={(v) => onUpdate({ depth: v })} />
@@ -839,4 +827,25 @@ function NodeEditor({ node, onUpdate, onUpdateStr }: { node: SDFNodeUI; onUpdate
         </div>
       );
   }
+}
+
+function TextEditor({ value, save }: { value: string; save: (text: string) => void }) {
+  const [draft, setDraft] = useState(value);
+  const error = textProblem(draft);
+  return (
+    <div className="px-2 mb-2">
+      <input aria-label="Text content" aria-invalid={!!error} aria-describedby="text-help"
+        className="w-full rounded px-2 py-1.5 text-sm" maxLength={TEXT_LIMIT}
+        style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-default)' }}
+        value={draft} onChange={event => setDraft(event.target.value)}
+        onBlur={() => { if (!error && draft !== value) save(draft); }}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && !error) event.currentTarget.blur();
+          if (event.key === 'Escape') setDraft(value);
+        }} />
+      <div id="text-help" className="mt-1 text-[11px]" style={{ color: error ? 'var(--accent-red)' : 'var(--text-muted)' }}>
+        {error ?? (draft !== value ? 'Enter to apply · Esc to reset' : 'Helvetiker · ' + value.length + '/' + TEXT_LIMIT)}
+      </div>
+    </div>
+  );
 }

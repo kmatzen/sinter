@@ -2,7 +2,7 @@ import { useModelerStore } from '../../store/modelerStore';
 import { useTreeUiStore } from '../../store/treeUiStore';
 import { TreeNode } from './TreeNode';
 import { PartsPalette } from './PartsPalette';
-import { NODE_LABELS } from '../../types/operations';
+import { NODE_LABELS, isTreeExportable } from '../../types/operations';
 import { Sparkles, ChevronsDownUp, ChevronsUpDown, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { SDFNodeUI } from '../../types/operations';
@@ -88,6 +88,8 @@ export function NodeTreeContent({ onClose }: { onClose?: () => void } = {}) {
   const expandAll = useModelerStore((s) => s.expandAll);
   const collapseAll = useModelerStore((s) => s.collapseAll);
   const allExpanded = tree ? expandedNodes.size > 0 : false;
+  const combineMode = useTreeUiStore(s => s.combineMode);
+  const setCombineMode = useTreeUiStore(s => s.setCombineMode);
   const movingNodeId = useTreeUiStore((s) => s.movingNodeId);
   const selectedNodeId = useModelerStore((s) => s.selectedNodeId);
   const selectedNodeIds = useModelerStore((s) => s.selectedNodeIds);
@@ -280,6 +282,24 @@ export function NodeTreeContent({ onClose }: { onClose?: () => void } = {}) {
         {tree && filteredTree && <TreeNode node={filteredTree} depth={0} forceExpanded={Boolean(query)} />}
       </div>
 
+      {tree && !isTreeExportable(tree) && (
+        <p role="status" className="px-2 py-1 text-xs" style={{ color: 'var(--accent)' }}>
+          {tree.enabled ? 'Fill missing inputs or enable operands to export.' : 'Enable the root to export.'}
+        </p>
+      )}
+      {tree && <div className="px-2 py-2 text-[11px]" style={{ borderTop: '1px solid var(--border-subtle)' }}>
+        <div className="flex items-center gap-1">
+          <span className="mr-auto">Combine</span>
+          {(['union', 'subtract', 'intersect'] as const).map(mode =>
+            <button key={mode} type="button" aria-pressed={combineMode === mode} onClick={() => setCombineMode(mode)}
+              className="rounded px-1.5 py-1 capitalize tap"
+              style={{ color: combineMode === mode ? 'var(--bg-deep)' : 'var(--text-primary)',
+                background: combineMode === mode ? 'var(--accent)' : 'var(--bg-elevated)' }}>{mode}</button>)}
+        </div>
+        <p className="mt-1" style={{ color: 'var(--text-primary)' }}>
+          {combineMode === 'union' ? 'Join shapes' : combineMode === 'subtract' ? 'Cut the target with the new shape' : 'Keep only the overlap'}. Empty slots fill first.
+        </p>
+      </div>}
       <PartsPalette />
     </>
   );

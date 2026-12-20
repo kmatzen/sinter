@@ -1,3 +1,4 @@
+import { vectorText } from './vectorText';
 import type { SDFNodeUI } from '../../types/operations';
 import { markSDFSource, type SDFNode } from './types';
 import { bakeMeshField } from './meshField';
@@ -104,6 +105,7 @@ function toSDFNodeInner(ui: SDFNodeUI): SDFNode | null {
     }
 
     case 'text': {
+      if (ui.data?.font === 'Helvetiker') return vectorText(ui.data.text, p.size, p.depth);
       const glyphData = ui.data?.glyphPaths ? JSON.parse(ui.data.glyphPaths) : null;
       return {
         kind: 'text', text: ui.data?.text || 'Text', size: p.size || 10, depth: p.depth || 2, font: 'sans-serif',

@@ -375,3 +375,21 @@ describe('chatStore.sendMessage', () => {
     expect(persisted.conversations[useChatStore.getState().conversationKey]).toHaveLength(2);
   });
 });
+
+describe('agent inspection turns', () => {
+  it('records the tool source, stages a proposal and rejects a stale apply', async () => {
+    useChatStore.setState({ apiKey: 'k', messages: [], pendingProposal: null, attachViewport: false });
+    useModelerStore.getState().resetDocument(null, 'Test');
+    streamLLMMessage.mockResolvedValueOnce('{"action":"operators"}')
+      .mockResolvedValueOnce(replaceWith('circle', { radius: 8 }));
+    await useChatStore.getState().sendMessage('ball');
+    const proposal = useChatStore.getState().pendingProposal!;
+    expect(proposal.source?.tools[0].result).toContain('textpath');
+    expect(proposal.tree?.kind).toBe('sphere');
+    expect(useModelerStore.getState().tree).toBeNull();
+    useModelerStore.getState().addPrimitive('box');
+    useChatStore.getState().applyProposal();
+    expect(useModelerStore.getState().tree?.kind).toBe('box');
+    expect(useChatStore.getState().proposalError).toMatch(/changed/);
+  });
+});

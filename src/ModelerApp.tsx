@@ -11,7 +11,6 @@ import { useEvaluator } from './engine/useEvaluator';
 import { useModelerStore } from './store/modelerStore';
 import { useChatStore } from './store/chatStore';
 import { startAutoSave } from './store/projectStore';
-import { startLocalAutoSave } from './store/localPersist';
 import { AppModals } from './components/ui/AppModals';
 import { handleModelerKeyDown } from './modelerShortcuts';
 import { CommandPalette } from './components/commands/CommandPalette';
@@ -70,7 +69,6 @@ function ModelerApp() {
 
   useEffect(() => {
     startAutoSave();
-    void startLocalAutoSave();
   }, []);
 
   useEffect(() => {

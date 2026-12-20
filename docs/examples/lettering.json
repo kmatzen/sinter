@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "projectName": "Raised lettering",
+  "tree": {
+    "kind": "union", "id": "badge", "label": "Badge", "params": { "smooth": 0 },
+    "children": [
+      {
+        "kind": "rect", "id": "plate", "label": "Plate",
+        "params": { "width": 64, "height": 22, "depth": 3 }
+      },
+      {
+        "kind": "translate", "id": "raise", "label": "Raise",
+        "params": { "x": 0, "y": 0, "z": 2 },
+        "children": [{
+          "kind": "textpath", "id": "letters", "label": "Lettering",
+          "params": { "size": 12, "depth": 2 }, "data": { "text": "Sinter" }
+        }]
+      }
+    ]
+  }
+}
