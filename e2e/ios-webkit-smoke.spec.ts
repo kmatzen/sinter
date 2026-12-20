@@ -123,6 +123,27 @@ test('tree and properties fit phone landscape and clear when crossing the tablet
   }
 });
 
+test('tablet menus have dark native controls and room for their labels', async ({ page }) => {
+  await page.setViewportSize({ width: 768, height: 1024 });
+  await enterModeler(page);
+  const toolbar = page.getByTestId('viewport-top-toolbar');
+  const quality = toolbar.getByLabel('Preview quality');
+  await expect(quality).toHaveCSS('color-scheme', 'dark');
+  await page.evaluate(() => document.fonts.ready);
+  for (const name of ['Transform pivot', 'Named view']) {
+    const menu = toolbar.getByLabel(name, { exact: true });
+    await expect(menu).toBeInViewport({ ratio: 1 });
+    const freeSpace = await menu.evaluate((element: HTMLSelectElement) => {
+      const style = getComputedStyle(element);
+      const context = document.createElement('canvas').getContext('2d')!;
+      context.font = style.fontSize + ' ' + style.fontFamily;
+      return element.clientWidth - context.measureText(element.selectedOptions[0].text).width;
+    });
+    // Leave space for the native menu indicator and horizontal padding.
+    expect(freeSpace).toBeGreaterThanOrEqual(24);
+  }
+});
+
 test('Draft 3MF and STL downloads reopen as closed meshes and STL imports into the tree', async ({ page }) => {
   test.slow();
   await enterModeler(page);

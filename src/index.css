@@ -134,6 +134,10 @@ input, textarea, [contenteditable], pre, p, .selectable {
     font-size: 16px;
   }
 
+  /* WebKit can paint a light native menu over the dark editor, even
+     with a transparent or explicitly dark background on the select. */
+  select { color-scheme: dark; }
+
   /* Range inputs are the one control the finger cannot miss by a pixel. */
   input[type="range"] { height: var(--tap); }
 

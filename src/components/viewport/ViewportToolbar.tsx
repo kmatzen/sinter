@@ -198,7 +198,7 @@ export function ViewportToolbar({ engine, topToolbarRef }: { engine: ThreeEngine
             aria-label="Transform pivot"
             title="Transform pivot"
             onChange={(event) => setGizmoPivot(event.target.value as typeof gizmoPivot)}
-            className="h-7 tap-h max-w-28 rounded bg-transparent px-1 text-[10px]"
+            className="h-7 tap-h max-w-28 pointer-coarse:max-w-40 rounded bg-transparent px-1 text-[10px]"
             style={{ color: 'var(--text-muted)' }}
           >
             <option value="object-origin">Object origin</option>
@@ -294,7 +294,7 @@ export function ViewportToolbar({ engine, topToolbarRef }: { engine: ThreeEngine
               if (view) engine?.applyNamedView(view);
               setSelectedNamedViewId(event.target.value);
             }}
-            className="h-7 tap-h max-w-28 rounded bg-transparent text-[10px] px-1"
+            className="h-7 tap-h max-w-28 pointer-coarse:max-w-40 rounded bg-transparent text-[10px] px-1"
             style={{ color: 'var(--text-muted)' }}
           >
             <option value="" disabled>Saved views</option>
