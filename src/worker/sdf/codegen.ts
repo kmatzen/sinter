@@ -168,16 +168,16 @@ function emitAsFunction(node: SDFNode, emit = emitNode): string {
   return fnName;
 }
 
-function hasDraftWall(node: SDFNode): boolean {
+function needsLocalDistance(node: SDFNode): boolean {
   return node.kind === 'draft' ||
-    ((node.kind === 'linearPattern' || node.kind === 'circularPattern') && node.child.kind === 'draft');
+    ((node.kind === 'linearPattern' || node.kind === 'circularPattern') && (node.child.kind === 'draft' || node.child.kind === 'bend'));
 }
 
 // Match localDistance: compare corrected distances across a hard union,
 // keeping the same spatial guards and avoiding gradients on exact fields.
 function emitDistanceTerm(node: SDFNode, p: string, lines: string[]): string {
   if (fieldScale(node) <= 1 + 1e-9) return emitNode(node, p, lines);
-  if (hasDraftWall(node)) return emitNode(node, p, lines, true);
+  if (needsLocalDistance(node)) return emitNode(node, p, lines, true);
   const result = nextVar();
   if (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON) {
     if ((node.a.kind === 'union' || node.b.kind === 'union') &&
@@ -191,7 +191,23 @@ function emitDistanceTerm(node: SDFNode, p: string, lines: string[]): string {
 /** Emit the CPU evaluator's bounded local gradient re-distancing. */
 function emitDistanceFunction(node: SDFNode): string {
   const scale = fieldScale(node);
-  if (scale > 1 + 1e-9 && (hasDraftWall(node) || (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON))) {
+  if (scale > 1 + 1e-9 && node.kind === 'bend' && Math.abs(node.angle) > SDF_PARAM_EPSILON && !bendInfo(node).rigid) {
+    // Both projections sample the same child. Compile it once, including
+    // when a stack contains multiple alternating bends and offsets.
+    const child = emitAsFunction(node.child);
+    const step = emitAsFunction(node, (n, p, lines) => emitNode(n, p, lines, false, child));
+    const childScale = fieldScale(node.child);
+    const distance = childScale <= 1 + 1e-9 ? child : emitCorrectedDistance(child, childScale);
+    const probe = emitAsFunction(node, (n, p, lines) => emitNode(n, p, lines, true, distance));
+    const fnName = `sdf_distance_${helperCounter++}`;
+    helperFunctions.push(`float ${fnName}(vec3 rp) {
+  float bound = ${step}(rp);
+  float end = bound * ${up(scale)};
+  return clamp(${probe}(rp), min(bound, end), max(bound, end));
+}`);
+    return fnName;
+  }
+  if (scale > 1 + 1e-9 && (needsLocalDistance(node) || (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON))) {
     return emitAsFunction(node, emitDistanceTerm);
   }
   const childFn = emitAsFunction(node);
@@ -571,7 +587,7 @@ function emitProfileDistanceHelper(profile: Extract<SDFNode, { kind: 'extrude' }
   return fnName;
 }
 
-function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraft: boolean): string {
+function emitNodeInner(node: SDFNode, pVar: string, lines: string[], distancePart: boolean, bendChild?: string): string {
   const result = nextVar();
 
   switch (node.kind) {
@@ -743,7 +759,7 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
     }
     case 'draft': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) {
-        return correctDraft ? emitDistanceTerm(node.child, pVar, lines) : emitNode(node.child, pVar, lines);
+        return distancePart ? emitDistanceTerm(node.child, pVar, lines) : emitNode(node.child, pVar, lines);
       }
       const child = emitDistanceFunction(node.child);
       const bounds = computeBounds(node.child);
@@ -754,7 +770,7 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
       const scale = fieldScale(node);
       const divisor = up(scale);
       const wall = (p: string) => `(${child}(${p}) - ${slope} * (${p}.${node.axis} - ${reference})) / ${divisor}`;
-      if (correctDraft) {
+      if (distancePart) {
         // The exact axial caps must not contribute to the wall gradient.
         const wallFn = `sdf_wall_${helperCounter++}`;
         helperFunctions.push(`float ${wallFn}(vec3 wp) { return ${wall('wp')}; }`);
@@ -782,11 +798,13 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return emitNode(node.child, pVar, lines);
       const { axis, direction } = node;
-      const { frame, innerRadius, innerEdge, bounds } = bendInfo(node);
+      const { frame, innerRadius, innerEdge, bounds, rigid } = bendInfo(node);
+      if (rigid) return emitNodeInner(rigid, pVar, lines, distancePart);
       const origin = up(node.origin), radius = up(frame.radius), half = up(frame.half);
       const sign = up(frame.sign), sin = up(frame.sin), cos = up(frame.cos);
       const a = up(innerRadius);
       const bp = `bp_${result}`;
+      const endU = up(frame.endU);
       // Match sourceU/sourceV and limitBendStep. Local names are scoped
       // so nested bends can share the same projection code.
       lines.push(`float ${result};
@@ -794,27 +812,36 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
   vec3 ${bp} = ${pVar};
   float u = ${pVar}.${axis} - ${origin};
   float w = ${sign} * ${pVar}.${direction};
-  float along = abs(u) * ${cos} + w * ${sin} - ${up(frame.endU)};
+  float along = abs(u) * ${cos} + w * ${sin} - ${endU};
   float v;
   if (along > 0.0) {
-    ${bp}.${axis} = ${origin} + (u < 0.0 ? -1.0 : 1.0) * (${half} + along);
     v = w * ${cos} + ${up(frame.endV)} - abs(u) * ${sin};
   } else {
     float y = ${radius} - w;
-    ${bp}.${axis} = ${origin} + (u == 0.0 ? 0.0 : atan(u, y) * ${radius});
     v = u == 0.0 ? w : w - u * (u / (length(vec2(u, y)) + y));
   }
   ${bp}.${direction} = ${sign} * v;
-  float inward = v - ${up(innerEdge)};
-  vec3 gap = max(vec3(${bounds.min.map(up)}) - ${pVar}, ${pVar} - vec3(${bounds.max.map(up)}));
+  float inward = v - ${up(innerEdge)};`);
+      if (distancePart) {
+        // Mirror bendProbe for the distance used by outer modifiers.
+        lines.push(`  float t = max(inward, 0.0);
+  float shift = t < ${a} ? t * t / (2.0 * ${a}) : t - 0.5 * ${a};
+  w -= shift / ${cos};
+  along = abs(u) * ${cos} + w * ${sin} - ${endU};`);
+      } else {
+        lines.push(`  vec3 gap = max(vec3(${bounds.min.map(up)}) - ${pVar}, ${pVar} - vec3(${bounds.max.map(up)}));
   ${result} = max(inward, max(gap.x, max(gap.y, gap.z)));
   if (inward < ${a}) {`);
-      const child = emitNode(node.child, bp, lines);
-      lines.push(`    float d = ${child} / ${up(fieldScale(node))};
+      }
+      lines.push(`  ${bp}.${axis} = ${origin} + (along > 0.0 ? (u < 0.0 ? -1.0 : 1.0) * (${half} + along)
+    : (u == 0.0 ? 0.0 : atan(u, ${radius} - w) * ${radius}));`);
+      const child = bendChild ? `${bendChild}(${bp})` : emitNode(node.child, bp, lines);
+      if (distancePart) lines.push(`  ${result} = ${child};`);
+      else lines.push(`    float d = ${child} / ${up(fieldScale(node))};
     if (d > 0.0 && inward + d > 0.0) d *= (2.0 * ${a} - inward) / (2.0 * ${a} + d);
     ${result} = max(${result}, d);
-  }
-}`);
+  }`);
+      lines.push('}');
       return result;
     }
     case 'transform': {
@@ -867,7 +894,7 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
       const live = hasLiveParams(node.child);
       const width = live ? node.count : staticWidth;
       const axVec = `vec3(${g(nax[0])}, ${g(nax[1])}, ${g(nax[2])})`;
-      const fnName = correctDraft ? emitDistanceFunction(node.child) : emitAsFunction(node.child);
+      const fnName = distancePart ? emitDistanceFunction(node.child) : emitAsFunction(node.child);
       if (width < node.count) {
         lines.push(`float ldot_${result} = dot(${pVar}, ${axVec});`);
         lines.push(`float lbase_${result} = clamp(floor((ldot_${result} - ${up(hi)}) / ${up(node.spacing)}) - 1.0, 0.0, ${g(node.count - width)});`);
@@ -885,7 +912,7 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraf
       const { isX, isZ, hiAng } = window;
       const live = hasLiveParams(node.child);
       const width = live ? node.count : window.width;
-      const fnName = correctDraft ? emitDistanceFunction(node.child) : emitAsFunction(node.child);
+      const fnName = distancePart ? emitDistanceFunction(node.child) : emitAsFunction(node.child);
       const plane = isX ? 'yz' : isZ ? 'xy' : 'xz';
       // Rounding the sector to six decimals accumulates over a full turn.
       const sector = window.sector.toFixed(12);
@@ -949,10 +976,10 @@ function emitPatternCandidate(guard: Guard | null, result: string, fnName: strin
   if (prune) lines.push('}');
 }
 
-function emitNode(node: SDFNode, pVar: string, lines: string[], correctDraft = false): string {
+function emitNode(node: SDFNode, pVar: string, lines: string[], distancePart = false, bendChild?: string): string {
   const previous = currentSourceId;
   currentSourceId = sdfSourceId(node);
-  try { return emitNodeInner(node, pVar, lines, correctDraft); }
+  try { return emitNodeInner(node, pVar, lines, distancePart, bendChild); }
   finally { currentSourceId = previous; }
 }
 

@@ -43,13 +43,43 @@ function localDistance(node: SDFNode, px: number, py: number, pz: number): numbe
   if (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON) {
     return hardUnion(node, px, py, pz, localDistance);
   }
-  // A pattern is a union of rigid copies. Sample the corrected wall and
-  // cap of each draft before selecting the nearest instance.
-  if ((node.kind === 'linearPattern' || node.kind === 'circularPattern') && node.child.kind === 'draft') {
+  // A pattern is a union of rigid copies. Correct each draft or bend
+  // before selecting the nearest instance.
+  if ((node.kind === 'linearPattern' || node.kind === 'circularPattern') && (node.child.kind === 'draft' || node.child.kind === 'bend')) {
     return patternDistance(node, px, py, pz, localDistance);
   }
   if (node.kind === 'draft') return draftDistance(node, px, py, pz, true);
+  if (node.kind === 'bend' && Math.abs(node.angle) > SDF_PARAM_EPSILON && !bendInfo(node).rigid) {
+    // A switch between a box guard and a ray step creates a spurious
+    // normal. Measure the child before those guards, keeping the result
+    // inside distanceI's interval for the actual step.
+    const step = evalAt(node, px, py, pz);
+    const distance = bendProbe(node, px, py, pz);
+    const end = step * maxCorrection;
+    return Math.max(Math.min(step, end), Math.min(Math.max(step, end), distance));
+  }
   return correctedDistance(node, px, py, pz, maxCorrection, evalAt);
+}
+
+// Extend the axial coordinate smoothly into the unsupported region.
+// Inward of the innermost radius, taper the rate of change from 1 to 0.
+// This keeps atan2 away from its singularity even on the centerline.
+// Never use this extension to classify the solid or advance a ray.
+function bendProbe(node: Extract<SDFNode, { kind: 'bend' }>, x: number, y: number, z: number): number {
+  const { axis, direction, frame, innerRadius, innerEdge } = bendInfo(node);
+  const u = (axis === 0 ? x : axis === 1 ? y : z) - node.origin;
+  const w = frame.sign * (direction === 0 ? x : direction === 1 ? y : z);
+  const v = sourceV(frame, u, w);
+  const s = Math.max(0, v - innerEdge);
+  const shift = s < innerRadius ? s * s / (2 * innerRadius) : s - innerRadius / 2;
+  const axial = node.origin + sourceU(frame, u, w - shift / frame.cos);
+  const radial = frame.sign * v;
+  const qx = axis === 0 ? axial : direction === 0 ? radial : x;
+  const qy = axis === 1 ? axial : direction === 1 ? radial : y;
+  const qz = axis === 2 ? axial : direction === 2 ? radial : z;
+  const scale = cachedFieldScale(node.child);
+  return scale <= 1 + 1e-9 ? evalAt(node.child, qx, qy, qz)
+    : correctedDistance(node.child, qx, qy, qz, scale, evalAt);
 }
 
 function correctedDistance<T extends SDFNode>(
@@ -350,7 +380,8 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evalAt(node.child, px, py, pz);
-      const { axis, direction, frame, innerRadius, innerEdge, bounds } = bendInfo(node);
+      const { axis, direction, frame, innerRadius, innerEdge, bounds, rigid } = bendInfo(node);
+      if (rigid) return evalAt(rigid, px, py, pz);
       const u = (axis === 0 ? px : axis === 1 ? py : pz) - node.origin;
       const w = frame.sign * (direction === 0 ? px : direction === 1 ? py : pz);
       const v = sourceV(frame, u, w);

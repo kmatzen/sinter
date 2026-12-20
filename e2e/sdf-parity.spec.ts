@@ -187,6 +187,18 @@ const CASES: [name: string, tree: SDFNode, cold?: boolean, sampleBox?: BBox][] =
   ['draft(box)', { kind: 'draft', axis: 'y', angle: 12, reference: 0, child: { kind: 'box', size: [30, 20, 40] } }],
   ['twist(translated box)', { kind: 'twist', axis: 'y', angle: 120, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [12, 24, 8] }, tx: 8, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
   ['bend(translated box)', { kind: 'bend', axis: 'y', direction: 'x', angle: 70, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [8, 40, 10] }, tx: 3, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
+  ['offset on a rigid bend tail', {
+    kind: 'offset', distance: 1, child: {
+      kind: 'bend', axis: 'y', direction: 'x', angle: 60, origin: 30, extent: 10,
+      child: { kind: 'sphere', radius: 4 },
+    },
+  }],
+  ['offset near the bend center', {
+    kind: 'offset', distance: 1, child: {
+      kind: 'bend', axis: 'y', direction: 'x', angle: 120, origin: 0, extent: 10,
+      child: { kind: 'sphere', radius: 4 },
+    },
+  }, false, { min: [2.67, -1.55, 3.1], max: [5.87, 1.65, 5.1] }],
   // The old endpoint switch crosses x ≈ -34.687 at y = 1, outside the
   // sphere's computed bounds. Pixel (15, 15) samples the repro at (-35, 1, 0).
   ['bend negative endpoint overlap', {

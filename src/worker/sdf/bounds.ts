@@ -6,6 +6,25 @@ import { profileLoopBoundsPoints } from './profile';
 
 type Bend = Extract<SDFNode, { kind: 'bend' }>;
 
+// A child wholly on a straight continuation undergoes a single rigid
+// transform. Applying the arc's distance correction here would change
+// the thickness of shells and offsets on an undeformed shape.
+function rigidTail(node: Bend, child: BBox, axis: number, direction: number, frame: ReturnType<typeof bendFrame>): SDFNode | null {
+  const side = child.min[axis] >= node.origin + frame.half ? 1 :
+    child.max[axis] <= node.origin - frame.half ? -1 : 0;
+  if (!side) return null;
+  const end = node.origin + side * frame.half;
+  const t = [0, 0, 0], r = [0, 0, 0];
+  t[axis] = node.origin + side * frame.endU - frame.cos * end;
+  t[direction] = frame.sign * (frame.endV - side * frame.sin * end);
+  const orientation = (axis + 1) % 3 === direction ? 1 : -1;
+  r[3 - axis - direction] = orientation * side * node.angle / 2;
+  return {
+    kind: 'transform', child: node.child,
+    tx: t[0], ty: t[1], tz: t[2], rx: r[0], ry: r[1], rz: r[2], sx: 1, sy: 1, sz: 1,
+  };
+}
+
 function prepareBend(node: Bend) {
   const axis = axisIndex(node.axis), direction = axisIndex(node.direction);
   const frame = bendFrame(node.angle, node.extent);
@@ -16,6 +35,7 @@ function prepareBend(node: Bend) {
   const innerEdge = Math.max(0, Math.min(inward, frame.radius * (1 - 1e-6)));
   return {
     axis, direction, frame, innerEdge, innerRadius: frame.radius - innerEdge,
+    rigid: rigidTail(node, child, axis, direction, frame),
     bounds: conservativeBendBounds(child, axis, direction, node.angle, node.origin, node.extent),
   };
 }
@@ -410,8 +430,8 @@ function computeFieldScale(node: SDFNode, childScale = fieldScale): number {
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return childScale(node.child);
-      const { frame, innerRadius } = bendInfo(node);
-      return childScale(node.child) * (frame.radius / innerRadius);
+      const { frame, innerRadius, rigid } = bendInfo(node);
+      return childScale(node.child) * (rigid ? 1 : frame.radius / innerRadius);
     }
     case 'shell':
       return childScale(node.child) * MODIFIER_DISTANCE_SAFETY;

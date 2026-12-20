@@ -257,7 +257,8 @@ export function evaluateInterval(node: SDFNode, box: BBox): Interval {
     }
     case 'bend': {
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return evaluateInterval(node.child, box);
-      const { axis, direction, frame, innerRadius, innerEdge, bounds } = bendInfo(node);
+      const { axis, direction, frame, innerRadius, innerEdge, bounds, rigid } = bendInfo(node);
+      if (rigid) return evaluateInterval(rigid, box);
       const coords = [x, y, z];
       const u = addK(coords[axis], -node.origin);
       const w = mulK(coords[direction], frame.sign);
