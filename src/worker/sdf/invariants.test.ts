@@ -73,6 +73,26 @@ describe('invariant: computeBounds contains all solid', () => {
     // field. Its bounds must include the draft slope in that level-set scale.
     expect(evaluateSDF(tree, [2, bounds.max[1] + 1e-4, 0.5])).toBeGreaterThanOrEqual(0);
   });
+
+  it('contains the shell beyond a tapered extrusion’s wider end cap', () => {
+    // Shrunk from the containment property, seed 987267641, sample 40.
+    const tree: SDFNode = {
+      kind: 'shell', thickness: 7.99999999999947,
+      child: {
+        kind: 'mirror', axes: [0, 0, 0],
+        child: {
+          kind: 'extrude', depth: 1, zMin: 0, zMax: 1, taper: 10.860242986183842,
+          plane: 'xy', wallThickness: 0,
+          profile: { outer: [[-2, -2], [2, -2], [2, 2], [-2, 2]], holes: [] },
+        },
+      },
+    };
+    const p: Vec3 = [-6.018253895276077, 0.1916284623516784, -0.47525162281241684];
+    expect(evaluateSDF(tree, p)).toBeLessThan(0);
+    const bounds = computeBounds(tree);
+    expect(bounds.min[0]).toBeLessThanOrEqual(p[0]);
+    expect(evaluateSDF(tree, [bounds.min[0] - 1e-4, 0, 0])).toBeGreaterThanOrEqual(0);
+  });
 });
 
 describe('invariant: the reported distance is a valid clearance (ball property)', () => {
@@ -335,6 +355,60 @@ describe('regressions for the defects these properties found', () => {
     expect(clearance).toBeGreaterThan(0);
     expect(clearance).toBeLessThanOrEqual(crossingDistance);
     expect(Math.abs(evaluateSDF(tree, q))).toBeLessThan(1e-9);
+  });
+
+  it('a round retains the box face when a conservative draft wins the raw union', () => {
+    // The draft reports a smaller distance than the box at the second
+    // point, even though the box face is closer in world space. Correcting
+    // only the winner used to jump from -0.0215 to +0.014 in 0.005 mm.
+    const box: SDFNode = { kind: 'box', size: [2, 2, 2] };
+    const draft: SDFNode = {
+      kind: 'draft', child: { kind: 'sphere', radius: 1 }, angle: 5, axis: 'x', reference: 0,
+    };
+    const p: Vec3 = [0, -1.135, -0.61], q: Vec3 = [0, -1.14, -0.61];
+    expect(evaluateSDF(box, p)).toBeLessThan(evaluateSDF(draft, p));
+    expect(evaluateSDF(box, q)).toBeGreaterThan(evaluateSDF(draft, q));
+    for (const [a, b] of [[box, draft], [draft, box]]) {
+      const tree: SDFNode = { kind: 'round', radius: 0.23, child: { kind: 'union', a, b, k: 0 } };
+      const start = evaluateSDF(tree, p);
+      expect(start).toBeLessThan(0);
+      expect(evaluateSDF(tree, q)).toBeLessThan(0);
+      const face: Vec3 = [0, -1.23, -0.61];
+      expect(evaluateSDF(tree, face)).toBeCloseTo(0, 10);
+      expect(Math.abs(start)).toBeLessThanOrEqual(Math.abs(face[1] - p[1]));
+    }
+  });
+
+  it('rounding a draft cannot invent a surface where its wall meets an axial cap', () => {
+    const child: SDFNode = {
+      kind: 'draft', child: { kind: 'sphere', radius: 1 }, angle: 5, axis: 'x', reference: 0,
+    };
+    const tree: SDFNode = { kind: 'round', radius: 3, child };
+    // At x=2.74 the raw wall wins. At x=2.78 the exact cap wins.
+    // Both points remain more than 3 mm from the drafted sphere.
+    const p: Vec3 = [2.74, 0, 4.1], q: Vec3 = [2.78, 0, 4.1];
+    expect(evaluateSDF(child, p)).toBeGreaterThan(p[0] - 1);
+    expect(evaluateSDF(child, q)).toBeCloseTo(q[0] - 1, 12);
+    expect(evaluateSDF(tree, p)).toBeGreaterThan(q[0] - p[0]);
+    expect(evaluateSDF(tree, q)).toBeGreaterThan(0);
+    expect(evaluateSDF(tree, [4, 0, 0])).toBeCloseTo(0, 10);
+  });
+
+  it('retains clearance across the cap of a repeated drafted cone', () => {
+    const tree: SDFNode = {
+      kind: 'round', radius: 3.0012644455614654,
+      child: {
+        kind: 'circularPattern', axis: [1, 0, 0], count: 2,
+        child: {
+          kind: 'draft', axis: 'x', angle: 0.0000010000000000000002, reference: 0,
+          child: { kind: 'cone', radius: 1, height: 2 },
+        },
+      },
+    };
+    const p: Vec3 = [2.777122855271733, -1.763372132459649, 4.087417152592629];
+    const q: Vec3 = [2.8736723939396636, -1.6102697722281736, 3.95336361088636];
+    expect(evaluateSDF(tree, p)).toBeGreaterThan(Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2]));
+    expect(evaluateSDF(tree, q)).toBeGreaterThan(0.2);
   });
 
   it('#238 thick shells used in subtraction retain conservative clearance', () => {

@@ -162,6 +162,27 @@ const CASES: [string, SDFNode, boolean?][] = [
     profile: { outer: [[0, 0], [0, -4], [3, -4], [3, 0]], holes: [] },
   }],
   ['round(ellipsoid)', { kind: 'round', radius: 6, child: { kind: 'ellipsoid', size: [60, 10, 20] } }],
+  ['round(union(box, draft))', {
+    kind: 'round', radius: 0.23, child: {
+      kind: 'union', k: 0,
+      a: { kind: 'box', size: [2, 2, 2] },
+      b: { kind: 'draft', child: { kind: 'sphere', radius: 1 }, angle: 5, axis: 'x', reference: 0 },
+    },
+  }],
+  ['round(draft) at the cap seam', {
+    kind: 'round', radius: 3,
+    child: { kind: 'draft', child: { kind: 'sphere', radius: 1 }, angle: 5, axis: 'x', reference: 0 },
+  }],
+  ['round(circularPattern(drafted cone))', {
+    kind: 'round', radius: 3.0012644455614654,
+    child: {
+      kind: 'circularPattern', axis: [1, 0, 0], count: 2,
+      child: {
+        kind: 'draft', axis: 'x', angle: 0.0000010000000000000002, reference: 0,
+        child: { kind: 'cone', radius: 1, height: 2 },
+      },
+    },
+  }],
   ['chamfer(box)', { kind: 'chamfer', distance: 4, child: { kind: 'box', size: [30, 20, 40] } }],
   ['draft(box)', { kind: 'draft', axis: 'y', angle: 12, reference: 0, child: { kind: 'box', size: [30, 20, 40] } }],
   ['twist(translated box)', { kind: 'twist', axis: 'y', angle: 120, origin: 0, extent: 30, child: { kind: 'transform', child: { kind: 'box', size: [12, 24, 8] }, tx: 8, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1 } }],
@@ -191,6 +212,28 @@ const CASES: [string, SDFNode, boolean?][] = [
     child: {
       kind: 'transform', child: { kind: 'box', size: [10, 10, 10] },
       tx: 37.5, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
+    },
+  }],
+  ['linearPattern with diagonal anisotropic child', {
+    kind: 'linearPattern', axis: [1, 1, 0], count: 17, spacing: 10,
+    child: { kind: 'ellipsoid', size: [2, 20, 2] },
+  }],
+  ['circularPattern with anisotropic arms', {
+    // Between two arms, the opposite instance can have the smallest field.
+    kind: 'circularPattern', axis: [1, 0, 0], count: 9,
+    child: {
+      kind: 'transform', child: { kind: 'box', size: [2, 2, 2] },
+      tx: 0, ty: 16, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 10, sz: 1,
+    },
+  }],
+  ['circularPattern with pruned profile copies', {
+    kind: 'circularPattern', axis: [0, 0, 1], count: 10, child: profilePart,
+  }, true],
+  ['circularPattern with narrow search window', {
+    kind: 'circularPattern', axis: [0, 0, 1], count: 16,
+    child: {
+      kind: 'transform', child: { kind: 'box', size: [2, 2, 2] },
+      tx: 16, ty: 0, tz: 0, rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
     },
   }],
   ['text with straight glyph outlines', TEXT_WITH_GLYPHS],

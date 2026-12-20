@@ -50,6 +50,10 @@ Sharp unions and differences can skip expensive right-hand subtrees. After sampl
 
 The test uses the largest gap outside a box, accounting for non-uniform scale. Eligible branches include groups of primitives, untapered straight-sided extrusions, transforms, mirrors and patterns. Smooth operations and intersections still evaluate both operands. Unsupported fields can still benefit from pruning further down their tree. The shader uses a higher cost threshold and skips the optimization on branches with live uniforms, so a drag cannot invalidate a baked bound.
 
+Linear and circular patterns restrict the search to nearby copies when the child gives exact exterior distances. Non-uniform scaling can make a farther copy report a smaller value. In that case the CPU and shader check all copies unless a conservative field bound rules one out. Interval evaluation covers every copy because the closest copy can vary across a cell.
+
+Tapered extrusions need extra room when a modifier samples a nonzero field level. The bounds account for the slope without changing the extrusion itself. For rounds, offsets and shells, the evaluators correct distances before combining sharp union operands or clipping drafted walls at their caps.
+
 - `npx tsx bench/pruning.bench.ts` times grid sampling and marching cubes on 16 separated profiles and a sphere control. Compare the checksums and median timings across revisions.
 - After installing Playwright Chromium, `npx tsx bench/pruning-render.bench.ts` compares static and exhaustive ray marching for eight profiles. It checks an 8-bit depth image and interleaves timed draws including readback. This measures SwiftShader on the host CPU. Hardware results depend on branch divergence, scene layout and driver.
 

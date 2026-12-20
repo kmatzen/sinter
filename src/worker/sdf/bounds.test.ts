@@ -1,6 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { computeBounds } from './bounds';
-import type { SDFNode } from './types';
+import { evaluateSDF } from './evaluate';
+import { evaluateInterval } from './interval';
+import { cannotImprove } from './pruning';
+import type { SDFNode, Vec3 } from './types';
 
 describe('computeBounds', () => {
   it('box centered at origin', () => {
@@ -61,6 +64,40 @@ describe('computeBounds', () => {
     const bb = computeBounds(shell);
     expect(bb.min[0]).toBeLessThan(-5);
     expect(bb.max[0]).toBeGreaterThan(5);
+  });
+
+  it.each(['xy', 'xz', 'yz'] as const)('projects modifier margins onto the tapered %s profile', (plane) => {
+    for (const taper of [-30, 30]) {
+      const child: SDFNode = {
+        kind: 'extrude', depth: 3, zMin: -1, zMax: 2, plane, taper, wallThickness: 0.4,
+        profile: { outer: [[-2,-1], [-1,-2], [1,-2], [2,-1], [2,1], [1,2], [-1,2], [-2,1]], holes: [] },
+      };
+      const wideCap = taper > 0 ? -1 : 2;
+      const axis = plane === 'xy' ? 'z' : plane === 'xz' ? 'y' : 'x';
+      // Probe just inside the cap (a draft clips there). A 1.04 mm gap in
+      // the sketch plane is only about 0.90 mm in the normalized field.
+      const inset = 1e-4;
+      const normal = wideCap + inset * Math.sign(taper);
+      const uAxis = plane === 'yz' ? 1 : 0;
+      const u = computeBounds(child).max[uAxis] + 1.04;
+      const p: Vec3 = plane === 'xy' ? [u, 0, normal] : plane === 'xz' ? [u, normal, 0] : [normal, u, 0];
+      expect(evaluateSDF(child, p)).toBeCloseTo(1.04 * Math.cos(Math.PI / 6) + inset / 2, 10);
+      expect(cannotImprove(child, ...p, 1)).toBe(false);
+      const expanded: SDFNode[] = [
+        { kind: 'shell', child, thickness: 2 },
+        { kind: 'offset', child, distance: 1 },
+        { kind: 'round', child, radius: 1 },
+        { kind: 'chamfer', child, distance: 1 },
+        { kind: 'draft', child, angle: taper > 0 ? -45 : 45, axis, reference: wideCap + Math.sign(taper) },
+        { kind: 'union', a: child, b: child, k: 4 },
+      ];
+      for (const tree of expanded) {
+        const bounds = computeBounds(tree);
+        expect(evaluateSDF(tree, p), tree.kind).toBeLessThan(0);
+        expect(bounds.max[uAxis], tree.kind).toBeGreaterThanOrEqual(u);
+        expect(evaluateInterval(tree, { min: p, max: p }).lo, tree.kind).toBeLessThan(0);
+      }
+    }
   });
 
   it('mirror doubles across axis', () => {

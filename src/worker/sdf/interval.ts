@@ -3,6 +3,7 @@ import type { SDFNode, BBox, Vec3 } from './types';
 import { SDF_PARAM_EPSILON } from './types';
 import { computeBounds, fieldScale, MODIFIER_DISTANCE_SAFETY } from './bounds';
 import { evaluateSDF } from './evaluate';
+import { circularWindow } from './patternWindow';
 
 /**
  * Interval-arithmetic evaluation of the SDF tree.
@@ -113,13 +114,6 @@ function inverseTransform(node: Extract<SDFNode, { kind: 'transform' }>): (p: Ve
   };
 }
 
-function rotateAbout(axis: 'x' | 'y' | 'z', ang: number): (p: Vec3) => Vec3 {
-  const c = Math.cos(ang), s = Math.sin(ang);
-  if (axis === 'x') return (p) => [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c];
-  if (axis === 'z') return (p) => [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
-  return (p) => [p[0] * c + p[2] * s, p[1], -p[0] * s + p[2] * c];
-}
-
 // Converted SDF nodes are immutable. Pattern orientation therefore only needs
 // to be normalized/trig-expanded once, not once per interval cell (hundreds of
 // thousands of times during verified bounds and grid octree evaluation).
@@ -139,13 +133,15 @@ const circularRotationCache = new WeakMap<object, ((p: Vec3) => Vec3)[]>();
 function patternRotations(node: Extract<SDFNode, { kind: 'circularPattern' }>): ((p: Vec3) => Vec3)[] {
   const cached = circularRotationCache.get(node);
   if (cached) return cached;
-  const ax = node.axis;
-  const isX = Math.abs(ax[0]) > Math.abs(ax[1]) && Math.abs(ax[0]) > Math.abs(ax[2]);
-  const isZ = !isX && Math.abs(ax[2]) > Math.abs(ax[1]);
-  const which: 'x' | 'y' | 'z' = isX ? 'x' : isZ ? 'z' : 'y';
-  const sector = (2 * Math.PI) / node.count;
+  const { isX, isZ, rotations: table } = circularWindow(node);
   const rotations = new Array<(p: Vec3) => Vec3>(node.count);
-  for (let i = 0; i < node.count; i++) rotations[i] = rotateAbout(which, -i * sector);
+  // Always cover every instance. A point's search window can move within a cell.
+  for (let i = 0; i < node.count; i++) {
+    const c = table[2 * i], s = table[2 * i + 1];
+    rotations[i] = isX ? (p) => [p[0], p[1] * c - p[2] * s, p[1] * s + p[2] * c]
+      : isZ ? (p) => [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]]
+      : (p) => [p[0] * c - p[2] * s, p[1], p[0] * s + p[2] * c];
+  }
   circularRotationCache.set(node, rotations);
   return rotations;
 }

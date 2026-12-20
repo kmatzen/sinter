@@ -92,11 +92,11 @@ float sharpCut(float a, float b) {
  * geometry without regenerating GLSL, so never bake a box for such a branch.
  * Keep the first operand's actual field, never substitute a box distance.
  */
-function emitSharpBoolean(node: Extract<SDFNode, { kind: 'union' | 'subtract' }>, p: string, result: string, lines: string[]) {
-  const a = emitNode(node.a, p, lines);
+function emitSharpBoolean(node: Extract<SDFNode, { kind: 'union' | 'subtract' }>, p: string, result: string, lines: string[], emit = emitNode) {
+  const a = emit(node.a, p, lines);
   const start = paramIndex;
   const body: string[] = [];
-  const b = emitNode(node.b, p, body);
+  const b = emit(node.b, p, body);
   if (node.kind === 'subtract' && sharpCutCount++ === 0) helperFunctions.push(SHARP_CUT);
   const combine = node.kind === 'union' ? `min(${a}, ${b})` : `sharpCut(${a}, ${b})`;
   const guard = start === paramIndex ? pruningBox(node.b) : null;
@@ -133,7 +133,7 @@ function hasLiveParams(node: SDFNode): boolean {
 // Emit each operand once. Spatially ordered blocks share the running minimum,
 // so one guard can skip a whole cluster. Keep live operands outside the BVH
 // even during construction: dragging must not reorder the generated shader.
-function emitUnionPlan(node: SDFNode, p: string, result: string, lines: string[]): boolean {
+function emitUnionPlan(node: SDFNode, p: string, result: string, lines: string[], emit = emitNode): boolean {
   if (!hotSourceIds) return false;
   const plan = buildUnionPlan(node, hasLiveParams);
   // Very cheap parts lose to divergent branches. Expensive parts already
@@ -141,7 +141,7 @@ function emitUnionPlan(node: SDFNode, p: string, result: string, lines: string[]
   if (!plan || plan.maxCost < 6 || plan.maxCost >= 24 || plan.root.box.cost < 48) return false;
   let seeded = false;
   function add(part: SDFNode) {
-    const d = emitNode(part, p, lines);
+    const d = emit(part, p, lines);
     lines.push(seeded ? `${result} = min(${result}, ${d});` : `float ${result} = ${d};`);
     seeded = true;
   }
@@ -158,21 +158,47 @@ function emitUnionPlan(node: SDFNode, p: string, result: string, lines: string[]
 }
 
 /** Emit a child node as a standalone GLSL function, returns the function name */
-function emitAsFunction(node: SDFNode): string {
+function emitAsFunction(node: SDFNode, emit = emitNode): string {
   const fnName = `sdf_helper_${helperCounter++}`;
   const fnLines: string[] = [];
-  const childResult = emitNode(node, 'hp', fnLines);
+  const childResult = emit(node, 'hp', fnLines);
   helperFunctions.push(
     `float ${fnName}(vec3 hp) {\n  ${fnLines.join('\n  ')}\n  return ${childResult};\n}`
   );
   return fnName;
 }
 
+function hasDraftWall(node: SDFNode): boolean {
+  return node.kind === 'draft' ||
+    ((node.kind === 'linearPattern' || node.kind === 'circularPattern') && node.child.kind === 'draft');
+}
+
+// Match localDistance: compare corrected distances across a hard union,
+// keeping the same spatial guards and avoiding gradients on exact fields.
+function emitDistanceTerm(node: SDFNode, p: string, lines: string[]): string {
+  if (fieldScale(node) <= 1 + 1e-9) return emitNode(node, p, lines);
+  if (hasDraftWall(node)) return emitNode(node, p, lines, true);
+  const result = nextVar();
+  if (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON) {
+    if ((node.a.kind === 'union' || node.b.kind === 'union') &&
+        emitUnionPlan(node, p, result, lines, emitDistanceTerm)) return result;
+    return emitSharpBoolean(node, p, result, lines, emitDistanceTerm);
+  }
+  lines.push(`float ${result} = ${emitDistanceFunction(node)}(${p});`);
+  return result;
+}
+
 /** Emit the CPU evaluator's bounded local gradient re-distancing. */
 function emitDistanceFunction(node: SDFNode): string {
-  const childFn = emitAsFunction(node);
   const scale = fieldScale(node);
-  if (scale <= 1 + 1e-9) return childFn;
+  if (scale > 1 + 1e-9 && (hasDraftWall(node) || (node.kind === 'union' && node.k <= SDF_PARAM_EPSILON))) {
+    return emitAsFunction(node, emitDistanceTerm);
+  }
+  const childFn = emitAsFunction(node);
+  return scale <= 1 + 1e-9 ? childFn : emitCorrectedDistance(childFn, scale);
+}
+
+function emitCorrectedDistance(childFn: string, scale: number): string {
   const fnName = `sdf_distance_${helperCounter++}`;
   const s = up(scale);
   helperFunctions.push(`float ${fnName}(vec3 rp) {
@@ -545,7 +571,7 @@ function emitProfileDistanceHelper(profile: Extract<SDFNode, { kind: 'extrude' }
   return fnName;
 }
 
-function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
+function emitNodeInner(node: SDFNode, pVar: string, lines: string[], correctDraft: boolean): string {
   const result = nextVar();
 
   switch (node.kind) {
@@ -716,13 +742,26 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
       return result;
     }
     case 'draft': {
-      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return emitNode(node.child, pVar, lines);
+      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) {
+        return correctDraft ? emitDistanceTerm(node.child, pVar, lines) : emitNode(node.child, pVar, lines);
+      }
       const child = emitDistanceFunction(node.child);
       const bounds = computeBounds(node.child);
       const index = node.axis === 'x' ? 0 : node.axis === 'z' ? 2 : 1;
       const component = `${pVar}.${node.axis}`;
-      const slope = Math.tan(node.angle * Math.PI / 180);
-      lines.push(`float dw_${result} = (${child}(${pVar}) - ${up(slope)} * (${component} - ${up(node.reference)})) / ${up(fieldScale(node.child) * MODIFIER_DISTANCE_SAFETY * Math.hypot(1, slope))};`);
+      const slope = up(Math.tan(node.angle * Math.PI / 180));
+      const reference = up(node.reference);
+      const scale = fieldScale(node);
+      const divisor = up(scale);
+      const wall = (p: string) => `(${child}(${p}) - ${slope} * (${p}.${node.axis} - ${reference})) / ${divisor}`;
+      if (correctDraft) {
+        // The exact axial caps must not contribute to the wall gradient.
+        const wallFn = `sdf_wall_${helperCounter++}`;
+        helperFunctions.push(`float ${wallFn}(vec3 wp) { return ${wall('wp')}; }`);
+        lines.push(`float dw_${result} = ${emitCorrectedDistance(wallFn, scale)}(${pVar});`);
+      } else {
+        lines.push(`float dw_${result} = ${wall(pVar)};`);
+      }
       lines.push(`float ${result} = max(dw_${result}, max(${up(bounds.min[index])} - ${component}, ${component} - ${up(bounds.max[index])}));`);
       return result;
     }
@@ -814,51 +853,48 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
       return result;
     }
     case 'linearPattern': {
-      // Domain repetition over a window sized from the child's own extent.
-      // The window width is a compile-time constant, which GLSL needs for the
-      // loop bound; SdfMesh keys its shader rebuild on the emitted source, so a
-      // parameter change that resizes the window recompiles rather than going
-      // stale through the uniform path.
-      const { axis: nax, hi, width } = linearWindow(node);
+      // A live child can move or become anisotropic via uniform patches
+      // without recompiling. Only narrow a window for a static child.
+      const { axis: nax, hi, width: staticWidth, guard } = linearWindow(node);
+      const live = hasLiveParams(node.child);
+      const width = live ? node.count : staticWidth;
       const axVec = `vec3(${g(nax[0])}, ${g(nax[1])}, ${g(nax[2])})`;
-      const fnName = emitAsFunction(node.child);
-      lines.push(`float ldot_${result} = dot(${pVar}, ${axVec});`);
-      lines.push(`float lbase_${result} = clamp(floor((ldot_${result} - ${up(hi)}) / ${up(node.spacing)}) - 1.0, 0.0, ${g(node.count - width)});`);
+      const fnName = correctDraft ? emitDistanceFunction(node.child) : emitAsFunction(node.child);
+      if (width < node.count) {
+        lines.push(`float ldot_${result} = dot(${pVar}, ${axVec});`);
+        lines.push(`float lbase_${result} = clamp(floor((ldot_${result} - ${up(hi)}) / ${up(node.spacing)}) - 1.0, 0.0, ${g(node.count - width)});`);
+      }
       lines.push(`float ${result} = 1e10;`);
       lines.push(`for (int lj_${result} = 0; lj_${result} < ${width}; lj_${result}++) {`);
-      lines.push(`  float lii_${result} = lbase_${result} + float(lj_${result});`);
-      lines.push(`  ${result} = min(${result}, ${fnName}(${pVar} - ${axVec} * (lii_${result} * ${up(node.spacing)})));`);
+      lines.push(`  float lii_${result} = ${width < node.count ? `lbase_${result} + ` : ''}float(lj_${result});`);
+      lines.push(`  vec3 q = ${pVar} - ${axVec} * (lii_${result} * ${up(node.spacing)});`);
+      emitPatternCandidate(live ? null : guard, result, fnName, lines);
       lines.push(`}`);
       return result;
     }
     case 'circularPattern': {
-      // Angular domain repetition over a window sized from the child's angular
-      // extent.  Instances tile the full turn, so the index needs no clamping.
-      const { isX, isZ, hiAng, width } = circularWindow(node);
-      const fnName = emitAsFunction(node.child);
-      const sector = `${g(2 * Math.PI / node.count)}`;
-      // Compute angle and radius in the rotation plane
-      if (isX) {
-        lines.push(`float cang_${result} = atan(${pVar}.z, ${pVar}.y);`);
-        lines.push(`float crad_${result} = length(${pVar}.yz);`);
-      } else if (isZ) {
-        lines.push(`float cang_${result} = atan(${pVar}.y, ${pVar}.x);`);
-        lines.push(`float crad_${result} = length(${pVar}.xy);`);
-      } else {
-        lines.push(`float cang_${result} = atan(${pVar}.z, ${pVar}.x);`);
-        lines.push(`float crad_${result} = length(${pVar}.xz);`);
+      const window = circularWindow(node);
+      const { isX, isZ, hiAng } = window;
+      const live = hasLiveParams(node.child);
+      const width = live ? node.count : window.width;
+      const fnName = correctDraft ? emitDistanceFunction(node.child) : emitAsFunction(node.child);
+      const plane = isX ? 'yz' : isZ ? 'xy' : 'xz';
+      // Rounding the sector to six decimals accumulates over a full turn.
+      const sector = window.sector.toFixed(12);
+      let index = `float(ci_${result})`;
+      if (width < node.count) {
+        const u = `${pVar}.${plane[0]}`, v = `${pVar}.${plane[1]}`;
+        lines.push(`float cang_${result} = ${u} == 0.0 ? sign(${v}) * 1.57079632679 : atan(${v}, ${u});`);
+        lines.push(`float cbase_${result} = floor((cang_${result} - ${up(hiAng)}) / ${sector}) - 1.0;`);
+        index = `mod(cbase_${result} + ${index}, ${g(node.count)})`;
       }
-      lines.push(`float cbase_${result} = floor((cang_${result} - ${up(hiAng)}) / ${sector}) - 1.0;`);
       lines.push(`float ${result} = 1e10;`);
       lines.push(`for (int ci_${result} = 0; ci_${result} < ${width}; ci_${result}++) {`);
-      lines.push(`  float ca_${result} = cang_${result} - (cbase_${result} + float(ci_${result})) * ${sector};`);
-      if (isX) {
-        lines.push(`  ${result} = min(${result}, ${fnName}(vec3(${pVar}.x, crad_${result} * cos(ca_${result}), crad_${result} * sin(ca_${result}))));`);
-      } else if (isZ) {
-        lines.push(`  ${result} = min(${result}, ${fnName}(vec3(crad_${result} * cos(ca_${result}), crad_${result} * sin(ca_${result}), ${pVar}.z)));`);
-      } else {
-        lines.push(`  ${result} = min(${result}, ${fnName}(vec3(crad_${result} * cos(ca_${result}), ${pVar}.y, crad_${result} * sin(ca_${result}))));`);
-      }
+      lines.push(`  float ca_${result} = -${sector} * ${index};`);
+      lines.push(`  float c = cos(ca_${result}), s = sin(ca_${result});`);
+      lines.push(`  vec3 q = ${pVar};`);
+      lines.push(`  q.${plane} = mat2(c, s, -s, c) * ${pVar}.${plane};`);
+      emitPatternCandidate(live ? null : window.guard, result, fnName, lines);
       lines.push(`}`);
       return result;
     }
@@ -897,10 +933,18 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
   }
 }
 
-function emitNode(node: SDFNode, pVar: string, lines: string[]): string {
+// As for sharp booleans, reserve divergent guards for expensive static fields.
+function emitPatternCandidate(guard: Guard | null, result: string, fnName: string, lines: string[]) {
+  const prune = hotSourceIds && guard && guard.cost >= 24;
+  if (prune) beginGuard(guard, 'q', result, result, lines);
+  lines.push(`  ${result} = min(${result}, ${fnName}(q));`);
+  if (prune) lines.push('}');
+}
+
+function emitNode(node: SDFNode, pVar: string, lines: string[], correctDraft = false): string {
   const previous = currentSourceId;
   currentSourceId = sdfSourceId(node);
-  try { return emitNodeInner(node, pVar, lines); }
+  try { return emitNodeInner(node, pVar, lines, correctDraft); }
   finally { currentSourceId = previous; }
 }
 

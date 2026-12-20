@@ -159,6 +159,9 @@ function arcDistance(p: Vec2, a: Vec2, b: Vec2, bulge: number): number {
 }
 
 function pointInBulgedLoop(p: Vec2, loop: Vec2[], bulges: number[] = []): boolean {
+  // Straight edges already count shared vertices once with a half-open ray.
+  // The arc endpoint adjustment can move that ray across a horizontal edge.
+  if (!bulges.some(Boolean)) return pointInLoop(p, loop);
   let crossings = 0;
   const scale = Math.max(1, ...loop.flatMap((point) => point.map(Math.abs)));
   const vertexEpsilon = scale * 1e-12;

@@ -39,7 +39,7 @@ export function computeBounds(node: SDFNode): BBox {
       return mergeBounds(
         computeBounds(node.a),
         computeBounds(node.b),
-        node.k > SDF_PARAM_EPSILON ? (node.k / 4) * Math.max(fieldScale(node.a), fieldScale(node.b)) : 0,
+        node.k > SDF_PARAM_EPSILON ? (node.k / 4) * Math.max(expansionScale(node.a), expansionScale(node.b)) : 0,
       );
     case 'subtract':
       return expandBounds(computeBounds(node.a), node.k);
@@ -61,19 +61,19 @@ export function computeBounds(node: SDFNode): BBox {
     // gradient sampling can land a fraction beyond the analytic Minkowski box
     // off principal axes, and clipping is worse than a conservative margin.
     case 'shell':
-      return expandBounds(computeBounds(node.child), (node.thickness / 2) * fieldScale(node.child));
+      return expandBounds(computeBounds(node.child), (node.thickness / 2) * expansionScale(node.child));
     case 'offset':
-      return expandBounds(computeBounds(node.child), Math.abs(node.distance) * fieldScale(node.child));
+      return expandBounds(computeBounds(node.child), Math.abs(node.distance) * expansionScale(node.child));
     case 'round':
-      return expandBounds(computeBounds(node.child), node.radius * fieldScale(node.child));
+      return expandBounds(computeBounds(node.child), node.radius * expansionScale(node.child));
     case 'chamfer':
-      return expandBounds(computeBounds(node.child), node.distance * fieldScale(node.child));
+      return expandBounds(computeBounds(node.child), node.distance * expansionScale(node.child));
     case 'draft': {
       const bounds = computeBounds(node.child);
       if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return bounds;
       const axis = node.axis === 'x' ? 0 : node.axis === 'z' ? 2 : 1;
       const slope = Math.tan(node.angle * Math.PI / 180);
-      const expansion = Math.max(0, slope * (bounds.min[axis] - node.reference), slope * (bounds.max[axis] - node.reference)) * fieldScale(node.child);
+      const expansion = Math.max(0, slope * (bounds.min[axis] - node.reference), slope * (bounds.max[axis] - node.reference)) * expansionScale(node.child);
       const result: BBox = { min: [...bounds.min], max: [...bounds.max] };
       for (let i = 0; i < 3; i++) if (i !== axis) {
         result.min[i] -= expansion;
@@ -284,9 +284,9 @@ export function computeBounds(node: SDFNode): BBox {
  * max(scale)/min(scale).  The ellipsoid is a gradient-corrected approximation
  * that also underestimates.
  *
- * `round`/`offset`/`shell` and their bounds are written as if the first case
- * always held, so they need to know the factor.  This returns an upper bound on
- * trueDistance / reportedDistance for the subtree — always >= 1.
+ * The evaluators use this factor to re-distance modifier inputs. Bounds
+ * also need the projection of nonzero field levels onto the sketch plane
+ * for tapered extrusions, handled separately in expansionScale.
  *
  * Caveat: the `max`-based booleans can also underestimate, by an amount that is
  * unbounded for a sufficiently thin wedge, so no finite factor is sound there.
@@ -314,14 +314,30 @@ export function fieldScale(node: SDFNode): number {
   return scale;
 }
 
-function computeFieldScale(node: SDFNode): number {
+// extrudeDistance divides the planar term by hypot(1, slope), even
+// beyond the end caps where the taper stops changing. A nonzero level of
+// that field can therefore extend this much farther in the sketch plane.
+// Keep fieldScale unchanged. Increasing it would turn on numerical gradient
+// correction in both evaluators and change the solid.
+const expansionScaleCache = new WeakMap<SDFNode, number>();
+function expansionScale(node: SDFNode): number {
+  const cached = expansionScaleCache.get(node);
+  if (cached !== undefined) return cached;
+  const scale = node.kind === 'extrude' && node.taper
+    ? Math.hypot(1, Math.tan(node.taper * Math.PI / 180))
+    : computeFieldScale(node, expansionScale);
+  expansionScaleCache.set(node, scale);
+  return scale;
+}
+
+function computeFieldScale(node: SDFNode, childScale = fieldScale): number {
   switch (node.kind) {
     case 'transform': {
       const s = [Math.abs(node.sx), Math.abs(node.sy), Math.abs(node.sz)];
       const lo = Math.min(s[0], s[1], s[2]);
       const hi = Math.max(s[0], s[1], s[2]);
       const aniso = lo > 1e-9 ? hi / lo : 1;
-      return fieldScale(node.child) * aniso;
+      return childScale(node.child) * aniso;
     }
     case 'ellipsoid': {
       // Reported as a scaled sphere, so it underestimates by the aspect ratio.
@@ -334,47 +350,46 @@ function computeFieldScale(node: SDFNode): number {
     case 'union':
     case 'subtract':
     case 'intersect':
-      return Math.max(fieldScale(node.a), fieldScale(node.b));
+      return Math.max(childScale(node.a), childScale(node.b));
     case 'hull': return 1;
     case 'revolve': return 1;
     case 'offset':
-      if (Math.abs(node.distance) <= SDF_PARAM_EPSILON) return fieldScale(node.child);
-      return fieldScale(node.child) * MODIFIER_DISTANCE_SAFETY;
+      if (Math.abs(node.distance) <= SDF_PARAM_EPSILON) return childScale(node.child);
+      return childScale(node.child) * MODIFIER_DISTANCE_SAFETY;
     case 'round':
-      if (node.radius <= SDF_PARAM_EPSILON) return fieldScale(node.child);
-      return fieldScale(node.child) * MODIFIER_DISTANCE_SAFETY;
+      if (node.radius <= SDF_PARAM_EPSILON) return childScale(node.child);
+      return childScale(node.child) * MODIFIER_DISTANCE_SAFETY;
     case 'chamfer':
-      if (node.distance <= SDF_PARAM_EPSILON) return fieldScale(node.child);
-      return fieldScale(node.child) * MODIFIER_DISTANCE_SAFETY;
+      if (node.distance <= SDF_PARAM_EPSILON) return childScale(node.child);
+      return childScale(node.child) * MODIFIER_DISTANCE_SAFETY;
     case 'draft':
-      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return fieldScale(node.child);
+      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return childScale(node.child);
       // evaluate.ts normalizes the combined child/linear field by the length
-      // of its draft slope. Preserve that correction here: outer modifiers
-      // use fieldScale() to turn their level-set distance into a conservative
-      // bounds expansion, and otherwise a round/offset can escape the box.
-      return fieldScale(node.child) * MODIFIER_DISTANCE_SAFETY *
+      // of its draft slope. Preserve that correction when converting the
+      // level-set distance into a bounds expansion for outer modifiers.
+      return childScale(node.child) * MODIFIER_DISTANCE_SAFETY *
         Math.hypot(1, Math.tan(node.angle * Math.PI / 180));
     case 'twist': {
-      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return fieldScale(node.child);
+      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return childScale(node.child);
       const bounds = computeBounds(node.child);
       const perpendicular = node.axis === 'x' ? [1, 2] : node.axis === 'z' ? [0, 1] : [0, 2];
       let radius = 0;
       for (const a of [bounds.min[perpendicular[0]], bounds.max[perpendicular[0]]])
         for (const b of [bounds.min[perpendicular[1]], bounds.max[perpendicular[1]]]) radius = Math.max(radius, Math.hypot(a, b));
       const rate = Math.abs(node.angle) * Math.PI / 180 / node.extent;
-      return fieldScale(node.child) * Math.max(1, 1 + radius * rate);
+      return childScale(node.child) * Math.max(1, 1 + radius * rate);
     }
     case 'bend': {
-      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return fieldScale(node.child);
+      if (Math.abs(node.angle) <= SDF_PARAM_EPSILON) return childScale(node.child);
       const bounds = computeBounds(node.child);
-      return fieldScale(node.child) * bendScale(bounds, axisIndex(node.direction), bendRate(node.angle, node.extent));
+      return childScale(node.child) * bendScale(bounds, axisIndex(node.direction), bendRate(node.angle, node.extent));
     }
     case 'shell':
-      return fieldScale(node.child) * MODIFIER_DISTANCE_SAFETY;
+      return childScale(node.child) * MODIFIER_DISTANCE_SAFETY;
     case 'mirror':
     case 'linearPattern':
     case 'circularPattern':
-      return fieldScale(node.child);
+      return childScale(node.child);
     default:
       return 1;
   }
