@@ -1,7 +1,7 @@
 import { computeBounds, fieldScale } from './bounds';
 import { SDF_PARAM_EPSILON, type BBox, type SDFNode } from './types';
 
-interface Guard extends BBox {
+export interface Guard extends BBox {
   scale: number;
   cost: number;
   magnitude: number;
@@ -44,11 +44,17 @@ function work(node: SDFNode): number {
 // As with fieldScale and patternWindow, nodes are immutable per evaluation.
 const cache = new WeakMap<SDFNode, Guard | null>();
 export function pruningBox(node: SDFNode): Guard | null {
+  const guard = fieldBox(node);
+  return guard && guard.cost >= 6 ? guard : null;
+}
+
+// Cheap primitives still contribute bounds to large spatial groups.
+export function fieldBox(node: SDFNode): Guard | null {
   const cached = cache.get(node);
   if (cached !== undefined) return cached;
   const cost = work(node);
   let result: Guard | null = null;
-  if (cost >= 6) {
+  if (cost > 0) {
     const { min, max } = computeBounds(node);
     const scale = fieldScale(node);
     const magnitude = Math.max(1, ...min.map(Math.abs), ...max.map(Math.abs));

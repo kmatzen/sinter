@@ -1,4 +1,5 @@
-import { pruningBox } from './pruning';
+import { buildUnionPlan, type Branch } from './bvh';
+import { pruningBox, type Guard } from './pruning';
 import type { SDFNode } from './types';
 import { hasGlyphOutlines, sdfSourceId, SDF_PARAM_EPSILON } from './types';
 import { linearWindow, circularWindow } from './patternWindow';
@@ -91,13 +92,55 @@ function emitSharpBoolean(node: Extract<SDFNode, { kind: 'union' | 'subtract' }>
     return result;
   }
   const threshold = node.kind === 'union' ? a : `-${a}`;
-  // Allow for float32 arithmetic and the six-decimal constants emitted by g().
-  const margin = Math.max(0.001, guard.magnitude * 1e-4);
   lines.push(`float ${result} = ${a};`);
-  lines.push(`vec3 gap_${result} = max(vec3(${guard.min.map(g)}) - ${p}, ${p} - vec3(${guard.max.map(g)}));`);
-  lines.push(`if (all(lessThanEqual(gap_${result}, vec3(max(0.0, ${threshold}) * ${g(guard.scale * 1.001)} + ${g(margin)})))) {`);
+  beginGuard(guard, p, threshold, result, lines);
   lines.push(...body, `  ${result} = ${combine};`, '}');
   return result;
+}
+
+function beginGuard(guard: Guard, p: string, threshold: string, id: string, lines: string[], group = false) {
+  // Allow for float32 arithmetic and the six-decimal constants emitted by g().
+  const margin = Math.max(0.001, guard.magnitude * 1e-4);
+  lines.push(`vec3 gap_${id} = max(vec3(${guard.min.map(g)}) - ${p}, ${p} - vec3(${guard.max.map(g)}));`);
+  const radius = `max(0.0, ${threshold}) * ${g(guard.scale * 1.001)} + ${g(margin)}`;
+  // The tighter Euclidean test pays for itself when it skips several parts.
+  lines.push(group
+    ? `if (length(max(gap_${id}, 0.0)) <= ${radius}) {`
+    : `if (all(lessThanEqual(gap_${id}, vec3(${radius})))) {`);
+}
+
+function hasLiveParams(node: SDFNode): boolean {
+  const id = sdfSourceId(node);
+  if (id && hotSourceIds?.has(id)) return true;
+  if ('child' in node) return hasLiveParams(node.child);
+  return 'a' in node && (hasLiveParams(node.a) || hasLiveParams(node.b));
+}
+
+// Emit each operand once. Spatially ordered blocks share the running minimum,
+// so one guard can skip a whole cluster. Keep live operands outside the BVH
+// even during construction: dragging must not reorder the generated shader.
+function emitUnionPlan(node: SDFNode, p: string, result: string, lines: string[]): boolean {
+  if (!hotSourceIds) return false;
+  const plan = buildUnionPlan(node, hasLiveParams);
+  // Very cheap parts lose to divergent branches. Expensive parts already
+  // get individual guards, where extra nested tests were slower as well.
+  if (!plan || plan.maxCost < 6 || plan.maxCost >= 24 || plan.root.box.cost < 48) return false;
+  let seeded = false;
+  function add(part: SDFNode) {
+    const d = emitNode(part, p, lines);
+    lines.push(seeded ? `${result} = min(${result}, ${d});` : `float ${result} = ${d};`);
+    seeded = true;
+  }
+  function visit(branch: Branch) {
+    const guarded = seeded && branch.box.cost >= 24;
+    if (guarded) beginGuard(branch.box, p, result, 'bvh_' + nextVar(), lines, true);
+    if ('parts' in branch) branch.parts.forEach(add);
+    else { visit(branch.left); visit(branch.right); }
+    if (guarded) lines.push('}');
+  }
+  plan.always.forEach(add);
+  visit(plan.root);
+  return true;
 }
 
 /** Emit a child node as a standalone GLSL function, returns the function name */
@@ -440,7 +483,7 @@ function emitProfileDistanceHelper(profile: Extract<SDFNode, { kind: 'extrude' }
     body.push(`float pd${li} = 1.0e30;`, `float pw${li} = 0.0;`);
     // Keep large straight-sided branches compact. Inlining every edge at
     // every ray-march call site can dominate shader compilation time.
-    if (!ignoreAxisEdges && loop.length >= 24 && !loopBulges[li]?.some(Boolean)) {
+    if (!ignoreAxisEdges && loop.length >= 6 && !loopBulges[li]?.some(Boolean)) {
       body.push(`vec2 points${li}[${loop.length + 1}];`);
       [...loop, loop[0]].forEach(([x, y], i) => {
         body.push(`points${li}[${i}] = vec2(${g(x)}, ${g(y)});`);
@@ -591,6 +634,8 @@ function emitNodeInner(node: SDFNode, pVar: string, lines: string[]): string {
       return result;
     }
     case 'union': {
+      if (node.k <= SDF_PARAM_EPSILON && (node.a.kind === 'union' || node.b.kind === 'union') &&
+          emitUnionPlan(node, pVar, result, lines)) return result;
       if (node.k <= SDF_PARAM_EPSILON) return emitSharpBoolean(node, pVar, result, lines);
       const a = emitNode(node.a, pVar, lines);
       const b = emitNode(node.b, pVar, lines);

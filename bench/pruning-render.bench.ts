@@ -5,11 +5,14 @@ import { chromium } from '@playwright/test';
 import { generateSDFFunction } from '../src/worker/sdf/codegen';
 import type { SDFNode } from '../src/worker/sdf/types';
 
-const parts = Array.from({ length: 8 }, (_, i): SDFNode => ({
-  kind: 'transform', tx: i % 4 * 12 - 18, ty: Math.floor(i / 4) * 12 - 6, tz: 0,
+// --bvh uses 32 spatially interleaved profiles below the individual guard threshold.
+const bvh = process.argv.includes('--bvh');
+const parts = Array.from({ length: bvh ? 32 : 8 }, (_, i): SDFNode => ({
+  kind: 'transform', tx: bvh ? (i * 13 % 8) * 6 - 21 : i % 4 * 12 - 18,
+  ty: bvh ? Math.floor((i * 13 % 32) / 8) * 6 - 9 : Math.floor(i / 4) * 12 - 6, tz: 0,
   rx: 0, ry: 0, rz: 0, sx: 1, sy: 1, sz: 1,
-  child: { kind: 'extrude', depth: 6, profile: { holes: [], outer: Array.from({ length: 32 }, (_, j) => {
-    const angle = j * Math.PI / 16, r = j % 2 ? 3 : 4;
+  child: { kind: 'extrude', depth: 6, profile: { holes: [], outer: Array.from({ length: bvh ? 8 : 32 }, (_, j) => {
+    const angle = j * Math.PI / (bvh ? 4 : 16), r = (j % 2 ? 3 : 4) / (bvh ? 2 : 1);
     return [r * Math.cos(angle), r * Math.sin(angle)];
   }) } },
 }));
@@ -18,6 +21,7 @@ const sources = [undefined, []].map(hotSourceIds => {
   const { glsl, paramValues } = generateSDFFunction(tree, { hotSourceIds });
   return glsl.replace(/u_p\[(\d+)\]/g, (_, i) => paramValues[i].toFixed(6));
 });
+if (bvh && !sources[1].includes('gap_bvh_')) throw Error('No BVH emitted');
 if (sources[0] === sources[1]) throw Error('No static guards emitted');
 
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });

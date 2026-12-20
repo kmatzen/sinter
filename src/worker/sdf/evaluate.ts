@@ -1,3 +1,4 @@
+import { unionPlan, type Branch } from './bvh';
 import { cannotImprove } from './pruning';
 import type { SDFNode, Vec3 } from './types';
 import { hasGlyphOutlines, SDF_PARAM_EPSILON } from './types';
@@ -83,6 +84,27 @@ function inverseRotation(node: Extract<SDFNode, { kind: 'transform' }>): Float64
   return m;
 }
 
+// Outside a group's box the largest axis gap lower-bounds every member's
+// scaled field. Inside, a negative value is possible, so always descend.
+function lowerBound(group: Branch, x: number, y: number, z: number): number {
+  const { min, max, magnitude, scale } = group.box;
+  const gap = Math.max(min[0] - x, x - max[0], min[1] - y, y - max[1], min[2] - z, z - max[2]) - magnitude * 1e-10;
+  return gap > 0 ? gap / scale : -Infinity;
+}
+
+function visit(group: Branch, x: number, y: number, z: number, best: number): number {
+  if ('parts' in group) {
+    for (const part of group.parts) best = Math.min(best, evalAt(part, x, y, z));
+    return best;
+  }
+  const { left, right } = group;
+  const a = lowerBound(left, x, y, z), b = lowerBound(right, x, y, z);
+  if (Math.min(a, b) > best) return best;
+  best = visit(a <= b ? left : right, x, y, z, best);
+  if (Math.max(a, b) > best) return best;
+  return visit(a <= b ? right : left, x, y, z, best);
+}
+
 export function evalAt(node: SDFNode, px: number, py: number, pz: number): number {
   switch (node.kind) {
     case 'box': {
@@ -158,6 +180,14 @@ export function evalAt(node: SDFNode, px: number, py: number, pz: number): numbe
     case 'revolve':
       return revolveDistance(node.profile, node.axis, node.angle, [px, py, pz], node.plane, node.frame);
     case 'union': {
+      if (node.k <= SDF_PARAM_EPSILON && (node.a.kind === 'union' || node.b.kind === 'union')) {
+        const plan = unionPlan(node);
+        if (plan) {
+          let best = visit(plan.root, px, py, pz, Infinity);
+          for (const part of plan.always) best = Math.min(best, evalAt(part, px, py, pz));
+          return best;
+        }
+      }
       const a = evalAt(node.a, px, py, pz);
       if (node.k <= SDF_PARAM_EPSILON && cannotImprove(node.b, px, py, pz, a)) return a;
       const b = evalAt(node.b, px, py, pz);

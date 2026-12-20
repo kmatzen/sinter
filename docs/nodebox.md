@@ -53,6 +53,16 @@ The test uses the largest gap outside a box, accounting for non-uniform scale. E
 - `npx tsx bench/pruning.bench.ts` times grid sampling and marching cubes on 16 separated profiles and a sphere control. Compare the checksums and median timings across revisions.
 - After installing Playwright Chromium, `npx tsx bench/pruning-render.bench.ts` compares static and exhaustive ray marching for eight profiles. It checks an 8-bit depth image and interleaves timed draws including readback. This measures SwiftShader on the host CPU. Hardware results depend on branch divergence, scene layout and driver.
 
+### Spatial grouping for large unions
+
+For sharp unions with at least eight bounded operands and enough work to amortize traversal, Sinter builds a bounding volume hierarchy (BVH). This is an evaluation plan. It leaves the editor tree, selection paths and undo history intact. A smooth blend, transform or difference remains a single operand. Parts without a proven distance bound are always evaluated.
+
+The CPU caches the plan by immutable node identity. It visits the nearer group first and skips the other when its lower bound exceeds the best sampled value. If the sample lies inside both boxes, both groups can still contribute negative distances. Each group uses the largest scale correction of its members.
+
+The viewport emits spatially grouped shader blocks for static parts of intermediate complexity. Live operands stay outside the hierarchy to allow uniform-only edits. Cheap primitives and individually expensive profiles keep their previous shader path because the added branches can slow those scenes down.
+
+Run `npx tsx bench/pruning-render.bench.ts --bvh` to compare grouped and exhaustive rendering on 32 interleaved eight-edge profiles. Both paths use the same outline loops. The benchmark verifies matching depth pixels before timing. The CPU benchmark above exercises the BVH on both assemblies.
+
 ## Visual regression checks
 
 Run from the repository root after `npm ci` on Linux.

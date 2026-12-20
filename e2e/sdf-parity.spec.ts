@@ -129,6 +129,12 @@ const profilePart: SDFNode = {
 };
 
 const CASES: [string, SDFNode, boolean?][] = [
+  ['spatially grouped profiles', Array.from({ length: 8 }, (_, i): SDFNode => ({
+    kind: 'transform', tx: (i * 3 % 8 - 3.5) * 5, ty: 0, tz: 0, rx: 0, ry: 0, rz: i * 15,
+    sx: 1, sy: 1.25, sz: 1, child: { kind: 'extrude', depth: 4, profile: {
+      outer: [[-2,0],[-1,-2],[1,-2],[2,0],[1,2],[-1,2]], holes: [],
+    } },
+  })).reduce((a, b): SDFNode => ({ kind: 'union', k: 0, a, b })), true],
   ['pruned union', { kind: 'union', a: { kind: 'sphere', radius: 12 }, b: profilePart, k: 0 }, true],
   ['pruned cutter', { kind: 'subtract', a: { kind: 'box', size: [36, 20, 10] }, b: profilePart, k: 0 }, true],
   ['box', { kind: 'box', size: [30, 20, 40] }],
