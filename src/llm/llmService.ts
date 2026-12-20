@@ -138,31 +138,24 @@ export function maxTokensFor(req: LLMRequest, model: string): number {
   return resolveThinking(req, model) ? 16000 : 4096;
 }
 
-/**
- * A 402 means the provider would not start the request, and its own body says
- * why far better than a generic message would — but it arrives as several
- * kilobytes of nested JSON with the same sentence repeated five times in
- * `previous_errors`. Surfacing the message and dropping the rest is the
- * difference between an actionable error and a wall of text.
- */
-function conciseDetail(status: number, detail: string): string {
-  if (status !== 402) return detail;
+// Providers can include the request and several previous errors in the body.
+// Show the actionable sentence without echoing that payload into the chat.
+function conciseDetail(detail: string): string {
   try {
     const parsed = JSON.parse(detail);
-    const message = parsed?.error?.message;
-    if (typeof message === 'string' && message) return message;
+    const message = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? parsed;
+    return typeof message === 'string' ? message.slice(0, 500) : '';
   } catch {
-    // Not JSON; fall through to the raw body.
+    return /^[{\[]/.test(detail.trimStart()) ? '' : detail.slice(0, 500);
   }
-  return detail;
 }
 
 async function raiseForStatus(res: Response, provider: ProviderDef): Promise<never> {
-  const detail = await res.text().catch(() => '');
+  const detail = conciseDetail(await res.text().catch(() => ''));
   if (res.status === 401 || res.status === 403) {
     throw new LLMAuthError(provider, res.status, detail.slice(0, 200));
   }
-  throw new Error(`${provider.label} API error (${res.status}): ${conciseDetail(res.status, detail)}`);
+  throw new Error(`${provider.label} API error (${res.status})${detail ? ': ' + detail : ''}`);
 }
 
 /**
@@ -267,8 +260,7 @@ async function streamAnthropic(
 
   for await (const { event, data } of parseSSE(reader)) {
     if (event === 'error') {
-      let msg = data;
-      try { msg = JSON.parse(data).error?.message || data; } catch {}
+      const msg = conciseDetail(data) || 'unknown error';
       throw new Error(`${provider.label} stream error: ${msg}`);
     }
     if (data === '[DONE]') break;

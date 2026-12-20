@@ -1,4 +1,5 @@
 import { readToolRequest, runTool, TOOL_LIMIT } from '../llm/agent';
+import { streamProse } from '../llm/assistantText';
 import { resolveTreeFormulas } from '../types/formulas';
 import { toSDFNode } from '../worker/sdf/convert';
 import { validateModelingEnvelope } from '../worker/sdf/modelingEnvelope';
@@ -432,18 +433,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
 
+    // Capture before starting a provider request. If the browser cannot
+    // encode the views, keep the prompt retryable without sending it alone.
+    const engine = getEngineRef();
+    let capture = null;
+    if (state.attachViewport && engine && useModelerStore.getState().tree) {
+      try {
+        capture = engine.captureMultiView(256);
+      } catch {
+        const messages: ChatMessage[] = [...state.messages, { role: 'user', content }, {
+          role: 'assistant', parseFailed: true,
+          content: 'Could not capture the viewport. Retry or turn off “Attach viewport images”.',
+        }];
+        saveMessages(messages);
+        set({ messages, pendingProposal: null, proposalError: null });
+        return;
+      }
+    }
+
     const conversationKey = state.conversationKey;
     const requestId = ++requestSequence;
     const controller = new AbortController();
     activeRequest?.controller.abort();
     activeRequest = { id: requestId, key: conversationKey, controller };
     const isCurrent = () => activeRequest?.id === requestId && get().conversationKey === conversationKey;
-
-    // Screenshots are optional. Geometry tools operate on the source tree.
-    const engine = getEngineRef();
-    const capture = state.attachViewport && engine && useModelerStore.getState().tree
-      ? engine.captureMultiView(256)
-      : null;
 
     const images = capture?.images;
     // Prepend image description to user message so the model understands the visual context
@@ -496,16 +509,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
             supportsThinking: state.supportsThinking,
             signal: controller.signal,
           },
-          (token) => {
+          streamProse((token) => {
             if (!isCurrent()) return;
-            // Append each token to the last (assistant) message
             set((s) => {
               const msgs = s.messages.slice();
               const last = msgs[msgs.length - 1];
               msgs[msgs.length - 1] = { ...last, content: last.content + token };
               return { messages: msgs };
             });
-          },
+          }),
         );
 
         if (!isCurrent()) return;
@@ -523,7 +535,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         set(s => ({ messages: [...s.messages.slice(0, -1), assistantPlaceholder] }));
       }
 
-      // Ensure the final message content matches the full response
+      // Keep the original reply for subsequent requests and saved context.
+      // The drawer projects it to prose, including for older conversations.
       const parsed = parseResponse(response);
       const parseFailed = !parsed && response.length > 0;
       set((s) => {
@@ -554,12 +567,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const msg = stopped ? 'Generation stopped. You can retry this request.' : `Error: ${err.message}`;
       set((s) => {
         const msgs = s.messages.slice();
-        const last = msgs[msgs.length - 1];
-        if (last.role === 'assistant' && !last.content) {
-          msgs[msgs.length - 1] = { role: 'assistant', content: msg, parseFailed: stopped || undefined };
-        } else {
-          msgs.push({ role: 'assistant', content: msg });
-        }
+        // A partial response and its failure belong to the same turn. Retry
+        // needs the original user request immediately before this message.
+        msgs[msgs.length - 1] = { role: 'assistant', content: msg, parseFailed: stopped || undefined };
         saveMessages(msgs);
         return { messages: msgs, isLoading: false };
       });

@@ -779,10 +779,39 @@ export class ThreeEngine {
     this.invalidate();
   }
 
-  /**
-   * Capture 4 views: current viewport + front/right/top.
-   * Returns base64 PNG data URLs at the given resolution.
-   */
+  /** Borrow the renderer only for the synchronous capture. The orbit controls
+   * and transform handles stay attached to the live camera throughout. */
+  private withCaptureView(draw: () => void, size?: number) {
+    const camera = this.camera;
+    const viewport = size === undefined ? null : this.renderer.getSize(new THREE.Vector2());
+    const autoClear = this.renderer.autoClear;
+    const target = this.renderer.getRenderTarget();
+    try {
+      this.gizmo.setVisible(false);
+      if (size !== undefined) {
+        this.camera = camera.clone();
+        // Resize the drawing buffer without changing the layout of the viewport.
+        this.renderer.setSize(size, size, false);
+        this.outlinePass.resize(size, size);
+      }
+      draw();
+    } finally {
+      this.camera = camera;
+      this.gizmo.setVisible(true);
+      this.renderer.autoClear = autoClear;
+      if (viewport) {
+        this.renderer.setSize(viewport.x, viewport.y, false);
+        this.outlinePass.resize(viewport.x, viewport.y);
+      }
+      this.renderer.setRenderTarget(target);
+      // Resizing clears both color and picking depth. Even a same-size
+      // screenshot leaves the last frame without handles. An idle camera
+      // won't emit a change, so explicitly request one normal frame.
+      this.invalidate();
+    }
+  }
+
+  /** Capture the current orientation and three axis views as image data URLs. */
   captureMultiView(size = 256): { images: string[]; description: string } | null {
     const sdfDisplay = useModelerStore.getState().sdfDisplay;
     if (!sdfDisplay) return null;
@@ -798,35 +827,10 @@ export class ThreeEngine {
     const dimY = (bbMax.y - bbMin.y).toFixed(1);
     const dimZ = (bbMax.z - bbMin.z).toFixed(1);
 
-    this.gizmo.setVisible(false);
-
-    // Save current state
-    const savedPos = this.camera.position.clone();
-    const savedQuat = this.camera.quaternion.clone();
-    const savedTarget = this.controls.target.clone();
-    const savedProjection = this.camera instanceof THREE.PerspectiveCamera
-      ? { kind: 'perspective' as const, aspect: this.camera.aspect }
-      : { kind: 'orthographic' as const, left: this.camera.left, right: this.camera.right, top: this.camera.top, bottom: this.camera.bottom };
-    const savedSize = new THREE.Vector2();
-    this.renderer.getSize(savedSize);
-
-    // Compute a zoom-to-fit position for the "current" view so edits are always framed
-    const fitDir = new THREE.Vector3().subVectors(savedPos, savedTarget);
+    const fitDir = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
     if (fitDir.lengthSq() < 1e-6) fitDir.set(1, 0.8, 1);
     fitDir.normalize();
     const fitPos = new THREE.Vector3().copy(center).addScaledVector(fitDir, dist);
-
-    // Set up small render target — resize OutlinePass to match
-    this.renderer.setSize(size, size);
-    this.outlinePass.resize(size, size);
-    if (this.camera instanceof THREE.PerspectiveCamera) {
-      this.camera.aspect = 1;
-    } else {
-      const half = Math.max(radius * 1.2, 0.05);
-      this.camera.left = -half; this.camera.right = half;
-      this.camera.top = half; this.camera.bottom = -half;
-    }
-    this.camera.updateProjectionMatrix();
 
     const views: Array<{ name: string; pos: THREE.Vector3; axes: string }> = [
       { name: 'current', pos: fitPos, axes: '' },
@@ -839,43 +843,39 @@ export class ThreeEngine {
     const overlay = document.createElement('canvas');
     overlay.width = size;
     overlay.height = size;
-    const ctx = overlay.getContext('2d')!;
+    const ctx = overlay.getContext('2d');
+    if (!ctx) throw new Error('Could not create a canvas for viewport images');
 
     const images: string[] = [];
-    for (const view of views) {
-      this.camera.position.copy(view.pos);
-      this.camera.lookAt(center);
-      this.camera.updateMatrixWorld();
-      this.sdfMesh.update();
-      this.outlinePass.render();
-
-      // Composite: render + ruler overlay
-      ctx.clearRect(0, 0, size, size);
-      ctx.drawImage(this.renderer.domElement, 0, 0, size, size);
-
-      // Draw ruler along the left edge for orthographic views
-      if (view.name !== 'current') {
-        this.drawRuler(ctx, size, view.name, bbMin, bbMax, dist);
+    this.withCaptureView(() => {
+      const camera = this.camera;
+      camera.zoom = 1;
+      if (camera instanceof THREE.PerspectiveCamera) {
+        camera.aspect = 1;
+      } else {
+        const half = Math.max(radius * 1.2, 0.05);
+        camera.left = -half; camera.right = half;
+        camera.top = half; camera.bottom = -half;
       }
+      camera.updateProjectionMatrix();
 
-      images.push(overlay.toDataURL('image/webp', 0.6));
-    }
+      for (const view of views) {
+        camera.position.copy(view.pos);
+        if (view.name === 'top') camera.up.set(0, 0, -1);
+        else if (view.name !== 'current') camera.up.set(0, 1, 0);
+        camera.lookAt(center);
+        camera.updateMatrixWorld();
+        this.sdfMesh.update();
+        this.outlinePass.render();
 
-    // Restore
-    this.camera.position.copy(savedPos);
-    this.camera.quaternion.copy(savedQuat);
-    this.controls.target.copy(savedTarget);
-    if (savedProjection.kind === 'perspective' && this.camera instanceof THREE.PerspectiveCamera) {
-      this.camera.aspect = savedProjection.aspect;
-    } else if (savedProjection.kind === 'orthographic' && this.camera instanceof THREE.OrthographicCamera) {
-      this.camera.left = savedProjection.left; this.camera.right = savedProjection.right;
-      this.camera.top = savedProjection.top; this.camera.bottom = savedProjection.bottom;
-    }
-    this.camera.updateProjectionMatrix();
-    this.renderer.setSize(savedSize.x, savedSize.y);
-    this.outlinePass.resize(savedSize.x, savedSize.y);
-    this.controls.update();
-    this.gizmo.setVisible(true);
+        ctx.clearRect(0, 0, size, size);
+        ctx.drawImage(this.renderer.domElement, 0, 0, size, size);
+        if (view.name !== 'current') {
+          this.drawRuler(ctx, size, view.name, bbMin, bbMax, dist);
+        }
+        images.push(overlay.toDataURL('image/webp', 0.6));
+      }
+    }, size);
 
     const description = [
       `Model bounding box: ${dimX} x ${dimY} x ${dimZ} mm (W x H x D).`,
@@ -1000,11 +1000,12 @@ export class ThreeEngine {
   }
 
   takeScreenshot(callback: (blob: Blob | null) => void) {
-    // Hide gizmo, re-render clean frame, capture, restore
-    this.gizmo.setVisible(false);
-    this.outlinePass.render();
-    this.renderer.domElement.toBlob(callback);
-    this.gizmo.setVisible(true);
+    this.withCaptureView(() => {
+      this.sdfMesh.update();
+      this.outlinePass.render();
+      // toBlob snapshots the pixels before invoking its asynchronous callback.
+      this.renderer.domElement.toBlob(callback);
+    });
   }
 
   dispose() {

@@ -274,12 +274,16 @@ describe('chatStore.sendMessage', () => {
   });
 
   it('stops generation and leaves the request retryable', async () => {
-    streamLLMMessage.mockImplementationOnce((req: { signal: AbortSignal }) =>
-      new Promise((_resolve, reject) => req.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))));
+    streamLLMMessage.mockImplementationOnce((req: { signal: AbortSignal }, onToken: (text: string) => void) => {
+      onToken('A new sphere.\n```json\n{"action":"replace","tree":');
+      return new Promise((_resolve, reject) => req.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))));
+    });
     const pending = useChatStore.getState().sendMessage('try this');
     await vi.waitFor(() => expect(useChatStore.getState().isLoading).toBe(true));
+    expect(lastMessage().content.trim()).toBe('A new sphere.');
     useChatStore.getState().stopGeneration();
     await pending;
+    expect(messages()).toHaveLength(2);
     expect(lastMessage().content).toMatch(/stopped/i);
     expect(lastMessage().parseFailed).toBe(true);
 
@@ -364,6 +368,21 @@ describe('chatStore.sendMessage', () => {
   });
 
   describe('viewport context', () => {
+    it('keeps the request retryable if the browser fails to encode a screenshot', async () => {
+      useModelerStore.getState().resetDocument(bentSphere(0), 'Model');
+      captureMultiView.mockImplementationOnce(() => { throw new Error('Encoding failed'); });
+      await useChatStore.getState().sendMessage('resize the ball');
+      expect(streamLLMMessage).not.toHaveBeenCalled();
+      expect(useChatStore.getState().isLoading).toBe(false);
+      expect(lastMessage()).toMatchObject({ content: expect.stringContaining('Could not capture'), parseFailed: true });
+
+      useChatStore.getState().setAttachViewport(false);
+      respondWith([replaceWith('sphere', { radius: 12 })]);
+      await useChatStore.getState().retryLast();
+      expect(streamLLMMessage).toHaveBeenCalledTimes(1);
+      expect(messages()[0].content).toBe('resize the ball');
+    });
+
     it('attaches renders and describes them when there is a model to look at', async () => {
       useModelerStore.setState({ tree: { id: 'b', kind: 'box', label: 'Box', params: { width: 1, height: 1, depth: 1 }, children: [], enabled: true } });
       captureMultiView.mockReturnValue({ images: ['data:image/webp;base64,AAA'], description: 'Model bounding box: 1 x 1 x 1 mm.' });
@@ -422,6 +441,30 @@ describe('chatStore.sendMessage', () => {
 });
 
 describe('agent inspection turns', () => {
+  it('keeps tool JSON off the streaming surface and preserves the original proposal for follow-ups', async () => {
+    useChatStore.setState({ apiKey: 'k', messages: [], pendingProposal: null, attachViewport: false });
+    useModelerStore.getState().resetDocument(null, 'Test');
+    const tool = '{"action":"operators"}';
+    const proposal = 'A small sphere.\n' + replaceWith('sphere', { radius: 2 });
+    const streamed: string[] = [];
+    for (const reply of [tool, proposal]) {
+      streamLLMMessage.mockImplementationOnce(async (_req: unknown, onToken: (text: string) => void) => {
+        for (const chunk of [reply.slice(0, 1), reply.slice(1)]) {
+          onToken(chunk);
+          streamed.push(lastMessage().content);
+        }
+        return reply;
+      });
+    }
+    await useChatStore.getState().sendMessage('a ball');
+    expect(streamed).toEqual(['', '', 'A', 'A small sphere.\n']);
+    expect(useChatStore.getState().pendingProposal?.source?.tools[0].action).toBe('operators');
+    respondWith(['Okay.']);
+    await useChatStore.getState().sendMessage('what size?');
+    const history = streamLLMMessage.mock.lastCall![0].messages;
+    expect(history[1].content).toBe(proposal);
+  });
+
   it('records the tool source, stages a proposal and rejects a stale apply', async () => {
     useChatStore.setState({ apiKey: 'k', messages: [], pendingProposal: null, attachViewport: false });
     useModelerStore.getState().resetDocument(null, 'Test');

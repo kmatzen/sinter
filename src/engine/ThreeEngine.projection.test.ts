@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ThreeEngine, interactivePixelRatio, viewportChangeAffectsCanvas } from './ThreeEngine';
+import { useModelerStore } from '../store/modelerStore';
 import { useViewportStore } from '../store/viewportStore';
 
 function harness() {
@@ -49,6 +50,66 @@ describe('viewport invalidation filtering', () => {
     const previous = useViewportStore.getState();
     expect(viewportChangeAffectsCanvas({ ...previous, clipPosition: previous.clipPosition + 1 }, previous)).toBe(true);
     expect(viewportChangeAffectsCanvas({ ...previous, gizmoMode: 'rotate' }, previous)).toBe(true);
+  });
+});
+
+describe('screenshot restoration', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    useModelerStore.setState({ sdfDisplay: null });
+  });
+
+  function captureHarness() {
+    const { engine, controls } = harness();
+    const gizmo = { setVisible: vi.fn(), setCamera: vi.fn() };
+    const renderer = {
+      getSize: (v: THREE.Vector2) => v.set(800, 400), setSize: vi.fn(),
+      getRenderTarget: () => null, setRenderTarget: vi.fn(), autoClear: true,
+      domElement: { toBlob: vi.fn() },
+    };
+    const outlinePass = { render: vi.fn(), resize: vi.fn() };
+    Object.assign(engine, { gizmo, renderer, outlinePass, sdfMesh: { update: vi.fn() }, drawRuler: vi.fn() });
+    return { engine, controls, gizmo, renderer, outlinePass };
+  }
+
+  it.each(['perspective', 'orthographic'] as const)('restores the %s view if a thumbnail fails', (projection) => {
+    const { engine, controls, gizmo, renderer, outlinePass } = captureHarness();
+    engine.setProjection(projection);
+    engine.camera.zoom = 1.75;
+    engine.camera.updateProjectionMatrix();
+    const camera = engine.camera;
+    const saved = camera.toJSON();
+    const target = controls.target.clone();
+    vi.clearAllMocks();
+    useModelerStore.setState({ sdfDisplay: {
+      bbMin: [-5, -5, -5], bbMax: [5, 5, 5], glsl: '', paramCount: 0, paramValues: [], textures: [], hasWarn: false,
+    } });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      clearRect: vi.fn(), drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL')
+      .mockReturnValueOnce('data:image/webp;base64,AAA')
+      .mockImplementationOnce(() => { throw new Error('Encoding failed'); });
+
+    expect(() => engine.captureMultiView()).toThrow('Encoding failed');
+    expect(engine.camera).toBe(camera);
+    expect(camera.toJSON()).toEqual(saved);
+    expect(controls.target).toEqual(target);
+    expect(controls.update).not.toHaveBeenCalled();
+    expect(renderer.setSize.mock.calls).toEqual([[256, 256, false], [800, 400, false]]);
+    expect(outlinePass.resize).toHaveBeenLastCalledWith(800, 400);
+    expect(gizmo.setVisible.mock.calls).toEqual([[false], [true]]);
+    expect(engine.invalidate).toHaveBeenCalledTimes(1);
+  });
+
+  it('schedules a normal frame with handles without waiting for the PNG callback', () => {
+    const { engine, renderer, gizmo } = captureHarness();
+    const receive = vi.fn();
+    engine.takeScreenshot(receive);
+    expect(renderer.domElement.toBlob).toHaveBeenCalledWith(receive);
+    expect(renderer.setSize).not.toHaveBeenCalled();
+    expect(gizmo.setVisible.mock.calls).toEqual([[false], [true]]);
+    expect(engine.invalidate).toHaveBeenCalledTimes(1);
   });
 });
 
