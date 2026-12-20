@@ -73,7 +73,7 @@ function createDimGroup(parent: SVGSVGElement): DimElements {
     'dominant-baseline': 'middle',
     fill: 'var(--text-primary)',
     'font-size': 11,
-    'font-family': 'JetBrains Mono, monospace',
+    'font-family': 'JetBrains Mono Variable, monospace',
     filter: 'url(#label-bg)',
   });
 

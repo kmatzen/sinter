@@ -7,7 +7,7 @@ import {
   fetchUserProfile,
   RefreshError,
 } from '../auth/oauth';
-import { clearProviderCaches } from '../storage';
+import { clearProviderCaches } from '../storage/providerCache';
 
 const AUTH_KEY = 'sinter_auth';
 

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -13,6 +14,13 @@ export default defineConfig({
     {
       name: 'sinter-build-identity',
       generateBundle() {
+        for (const family of ['outfit', 'jetbrains-mono']) {
+          this.emitFile({
+            type: 'asset',
+            fileName: `fonts/${family}-license.txt`,
+            source: readFileSync(`node_modules/@fontsource-variable/${family}/LICENSE`),
+          });
+        }
         this.emitFile({
           type: 'asset',
           fileName: 'build.json',

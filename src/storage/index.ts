@@ -1,5 +1,5 @@
 import type { ProviderName, StorageProvider } from './types';
-import { googleStorage, clearGoogleCache } from './google';
+import { googleStorage } from './google';
 import { githubStorage } from './github';
 
 export { StorageConflictError } from './types';
@@ -14,9 +14,7 @@ export function getStorageProvider(name: ProviderName): StorageProvider {
   }
 }
 
-export function clearProviderCaches() {
-  clearGoogleCache();
-}
+export { clearProviderCaches } from './providerCache';
 
 export function buildShareUrl(provider: ProviderName, externalId: string): string {
   return `${window.location.origin}/shared#provider=${provider}&id=${externalId}`;

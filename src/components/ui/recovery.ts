@@ -1,6 +1,3 @@
-import { readLocalBackupJSON } from '../../store/localPersist';
-import { useModelerStore } from '../../store/modelerStore';
-
 export interface RecoveryFile {
   json: string;
   filename: string;
@@ -24,6 +21,9 @@ function safeFilename(name: string): string {
 
 /** Return the newest serializable document without mutating any recovery slot. */
 export async function buildRecoveryFile(): Promise<RecoveryFile | null> {
+  // The global error boundary also wraps the landing page. Only load the
+  // editor stores when recovery is actually requested.
+  const { useModelerStore } = await import('../../store/modelerStore');
   const state = useModelerStore.getState();
   try {
     const json = state.toJSON();
@@ -41,6 +41,7 @@ export async function buildRecoveryFile(): Promise<RecoveryFile | null> {
     } catch { /* fall through to durable browser recovery */ }
   }
 
+  const { readLocalBackupJSON } = await import('../../store/localPersist');
   const json = await readLocalBackupJSON();
   if (!json || !validRecoveryJSON(json)) return null;
   let name = 'sinter-recovery';

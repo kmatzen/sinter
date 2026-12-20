@@ -25,7 +25,7 @@ vi.mock('../auth/oauth', () => ({
   refreshGoogleToken: (...args: unknown[]) => refreshGoogleToken(...args),
   RefreshError,
 }));
-vi.mock('../storage', () => ({ clearProviderCaches: vi.fn() }));
+vi.mock('../storage/providerCache', () => ({ clearProviderCaches: vi.fn() }));
 
 const AUTH_KEY = 'sinter_auth';
 
