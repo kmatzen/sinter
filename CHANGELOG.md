@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- AI chat shows the assistant’s explanation and proposal review without printing the underlying JSON during generation or when reopening a conversation.
 - Steep bends keep both straight ends in the viewport and in exported meshes. Moving a child in World space tracks the bent part. Invalid bends are caught before live previews or AI proposals replace valid geometry.
 - Export sampling accounts for compression on the inside of a bend. Known geometry errors fail verification even when other samples are inconclusive.
 - Tapered profiles, repeated shapes and rounded drafts retain material near their bounds.

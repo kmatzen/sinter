@@ -274,12 +274,16 @@ describe('chatStore.sendMessage', () => {
   });
 
   it('stops generation and leaves the request retryable', async () => {
-    streamLLMMessage.mockImplementationOnce((req: { signal: AbortSignal }) =>
-      new Promise((_resolve, reject) => req.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')))));
+    streamLLMMessage.mockImplementationOnce((req: { signal: AbortSignal }, onToken: (text: string) => void) => {
+      onToken('A new sphere.\n```json\n{"action":"replace","tree":');
+      return new Promise((_resolve, reject) => req.signal.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))));
+    });
     const pending = useChatStore.getState().sendMessage('try this');
     await vi.waitFor(() => expect(useChatStore.getState().isLoading).toBe(true));
+    expect(lastMessage().content.trim()).toBe('A new sphere.');
     useChatStore.getState().stopGeneration();
     await pending;
+    expect(messages()).toHaveLength(2);
     expect(lastMessage().content).toMatch(/stopped/i);
     expect(lastMessage().parseFailed).toBe(true);
 
@@ -422,6 +426,30 @@ describe('chatStore.sendMessage', () => {
 });
 
 describe('agent inspection turns', () => {
+  it('keeps tool JSON off the streaming surface and preserves the original proposal for follow-ups', async () => {
+    useChatStore.setState({ apiKey: 'k', messages: [], pendingProposal: null, attachViewport: false });
+    useModelerStore.getState().resetDocument(null, 'Test');
+    const tool = '{"action":"operators"}';
+    const proposal = 'A small sphere.\n' + replaceWith('sphere', { radius: 2 });
+    const streamed: string[] = [];
+    for (const reply of [tool, proposal]) {
+      streamLLMMessage.mockImplementationOnce(async (_req: unknown, onToken: (text: string) => void) => {
+        for (const chunk of [reply.slice(0, 1), reply.slice(1)]) {
+          onToken(chunk);
+          streamed.push(lastMessage().content);
+        }
+        return reply;
+      });
+    }
+    await useChatStore.getState().sendMessage('a ball');
+    expect(streamed).toEqual(['', '', 'A', 'A small sphere.\n']);
+    expect(useChatStore.getState().pendingProposal?.source?.tools[0].action).toBe('operators');
+    respondWith(['Okay.']);
+    await useChatStore.getState().sendMessage('what size?');
+    const history = streamLLMMessage.mock.lastCall![0].messages;
+    expect(history[1].content).toBe(proposal);
+  });
+
   it('records the tool source, stages a proposal and rejects a stale apply', async () => {
     useChatStore.setState({ apiKey: 'k', messages: [], pendingProposal: null, attachViewport: false });
     useModelerStore.getState().resetDocument(null, 'Test');

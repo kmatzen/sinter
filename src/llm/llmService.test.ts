@@ -247,6 +247,17 @@ describe('402 credit errors', () => {
 });
 
 describe('errors', () => {
+  it.each([401, 429, 500])('keeps the provider message and drops JSON metadata on HTTP %i', async (status) => {
+    const body = JSON.stringify({ error: { message: 'Try again later.', metadata: { previous_errors: [] } } });
+    mockFetch(new Response(body, { status }));
+    const error = await streamLLMMessage(
+      { systemPrompt: 'sp', messages, apiKey: 'k', provider: 'openai' }, () => {},
+    ).catch((err: Error) => err.message);
+    expect(error).toContain(String(status));
+    expect(error).toContain('Try again later.');
+    expect(error).not.toContain('metadata');
+  });
+
   it('raises a distinct auth error on 401 and names the fix', async () => {
     mockFetch(sseResponse(['unauthorized'], false, 401));
     const err = await streamLLMMessage(

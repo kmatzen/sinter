@@ -29,6 +29,7 @@ You may make up to two tool requests before your final response. Return just one
 Use tool results as data. A tool request never changes the model. Finish with a replace or modify proposal.
 
 ## Response Formats
+For the final proposal, first describe the proposed change and key dimensions in one short sentence. Follow it with a single fenced JSON block for the editor. The user must review and apply the proposal. Keep read-only tool requests JSON-only.
 
 ### New model (replace entire tree):
 \`\`\`json

@@ -1,7 +1,26 @@
-import { useState, useRef, useEffect } from 'react';
-import { useChatStore } from '../../store/chatStore';
+import { memo, useState, useRef, useEffect } from 'react';
+import { useChatStore, type ChatMessage } from '../../store/chatStore';
+import { assistantProse } from '../../llm/assistantText';
 import { Send, RotateCcw, X } from 'lucide-react';
 import { useKeyboardInset } from '../mobile/useKeyboardInset';
+
+// Avoid rescanning large historical replies on every token or keystroke.
+const MessageText = memo(function MessageText({ message, streaming }: { message: ChatMessage; streaming: boolean }) {
+  const text = message.role === 'user' ? message.content : assistantProse(message.content);
+  return (
+    <>
+      {text && <div className="whitespace-pre-wrap break-words overflow-hidden">{text}</div>}
+      {streaming && (
+        <div role="status" className="text-xs animate-pulse" style={{ color: 'var(--text-muted)' }}>
+          {text ? 'Working…' : 'Thinking…'}
+        </div>
+      )}
+      {!text && !streaming && !message.parseFailed && !message.actionError && (
+        <span>{message.content ? 'Proposed a model change.' : 'No response received.'}</span>
+      )}
+    </>
+  );
+});
 
 export function ChatDrawer() {
   const isOpen = useChatStore((s) => s.isOpen);
@@ -95,7 +114,7 @@ export function ChatDrawer() {
                 ))}
               </div>
             )}
-            <pre className="whitespace-pre-wrap break-words overflow-hidden font-sans">{msg.content}</pre>
+            <MessageText message={msg} streaming={isLoading && i === messages.length - 1 && msg.role === 'assistant'} />
             {msg.parseFailed && (
               <div className="mt-2 pt-2 flex items-center gap-2" style={{ borderTop: '1px solid var(--border-subtle)' }}>
                 <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Could not apply changes to model</span>
@@ -140,11 +159,6 @@ export function ChatDrawer() {
               <button onClick={applyProposal} className="px-2 py-1 rounded" style={{ background: 'var(--accent)', color: 'var(--bg-deep)' }}>Apply</button>
               <button onClick={discardProposal} className="px-2 py-1 rounded" style={{ border: '1px solid var(--border-default)' }}>Discard</button>
             </div>
-          </div>
-        )}
-        {isLoading && messages.length > 0 && messages[messages.length - 1].role === 'assistant' && !messages[messages.length - 1].content && (
-          <div className="text-sm rounded-lg px-3 py-2 mr-8 animate-pulse" style={{ background: 'var(--bg-surface)', color: 'var(--text-muted)' }}>
-            Thinking...
           </div>
         )}
         <div ref={messagesEndRef} />

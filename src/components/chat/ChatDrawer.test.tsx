@@ -37,4 +37,24 @@ describe('AI model proposal preview', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
     expect(useChatStore.getState().pendingProposal).toBeNull();
   });
+
+  it('keeps user input literal and hides model data even in older conversations', () => {
+    const literal = '{"width":12}';
+    useChatStore.setState({
+      pendingProposal: null,
+      messages: [
+        { role: 'user', content: literal },
+        { role: 'assistant', content: '{"kind":"sphere","params":{"radius":4}}' },
+        { role: 'assistant', content: 'Resize it.\n```json\n{"action":"modify","changes":[]}\n```', actionError: 'Invalid size' },
+        { role: 'assistant', content: '{"action":"replace","tree":', parseFailed: true },
+      ],
+    });
+    const { container } = render(<ChatDrawer />);
+    expect(screen.getByText(literal)).toBeVisible();
+    expect(screen.getByText('Proposed a model change.')).toBeVisible();
+    expect(screen.getByText('Resize it.')).toBeVisible();
+    expect(screen.getByRole('alert')).toHaveTextContent('Invalid size');
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+    expect(container.textContent).not.toMatch(/"action"|"radius"|```/);
+  });
 });
