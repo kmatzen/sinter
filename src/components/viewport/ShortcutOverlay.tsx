@@ -39,16 +39,17 @@ export function ShortcutOverlay() {
   );
 
   return (
-    <div className="absolute inset-0 flex items-center justify-center z-50 pointer-events-none">
+    <div className="absolute inset-0 flex items-center justify-center z-50 pointer-events-none p-2">
       <div ref={surface} role="dialog" aria-modal="true"
-           onKeyDown={(event) => { if (event.key === '?') { event.preventDefault(); close(); } }} aria-labelledby="shortcut-title" className="bg-zinc-900/95 border border-zinc-700 rounded-lg p-5 pointer-events-auto shadow-2xl">
-        <div className="flex items-center justify-between mb-3">
+           onKeyDown={(event) => { if (event.key === '?') { event.preventDefault(); close(); } }} aria-labelledby="shortcut-title"
+           className="flex flex-col max-w-full max-h-full bg-zinc-900 border border-zinc-700 rounded-lg p-4 sm:p-5 pointer-events-auto shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between mb-3">
           <h3 id="shortcut-title" className="text-sm font-medium text-zinc-200">Keyboard Shortcuts</h3>
-          <button onClick={close} aria-label="Close keyboard shortcuts" className="text-zinc-300 hover:text-zinc-300 text-xs">
+          <button onClick={close} aria-label="Close keyboard shortcuts" className="tap text-zinc-300 hover:text-white text-sm">
             {'\u2715'}
           </button>
         </div>
-        <div className="space-y-1.5">
+        <div role="region" aria-label="Shortcut list" className="min-h-0 overflow-y-auto overscroll-contain space-y-1.5" tabIndex={0}>
           {SHORTCUTS.map(([key, desc]) => (
             <div key={key} className="flex items-center gap-3">
               <kbd className="text-[10px] bg-zinc-800 border border-zinc-600 rounded px-1.5 py-0.5 text-zinc-300 font-mono min-w-[60px] text-center">
@@ -57,9 +58,9 @@ export function ShortcutOverlay() {
               <span className="text-xs text-zinc-300">{desc}</span>
             </div>
           ))}
+          <p className="text-[10px] text-zinc-300 mt-3">Press ? to close</p>
+          <p className="text-[10px] text-zinc-300 mt-1">The node tree and property controls are the keyboard and screen-reader alternative to direct canvas manipulation.</p>
         </div>
-        <p className="text-[10px] text-zinc-300 mt-3">Press ? to close</p>
-        <p className="text-[10px] text-zinc-300 mt-1">The node tree and property controls are the keyboard and screen-reader alternative to direct canvas manipulation.</p>
       </div>
     </div>
   );
