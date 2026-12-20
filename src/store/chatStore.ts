@@ -1,5 +1,7 @@
 import { readToolRequest, runTool, TOOL_LIMIT } from '../llm/agent';
 import { resolveTreeFormulas } from '../types/formulas';
+import { toSDFNode } from '../worker/sdf/convert';
+import { validateModelingEnvelope } from '../worker/sdf/modelingEnvelope';
 import { create } from 'zustand';
 import { budgetMessages, maxTokensFor, streamLLMMessage } from '../llm/llmService';
 import { buildSystemPrompt } from '../llm/systemPrompt';
@@ -119,11 +121,20 @@ function removeNode(tree: SDFNodeUI, id: string): SDFNodeUI | null {
   };
 }
 
+// Validate the final, resolved geometry. Empty inputs are allowed while
+// editing, and a multi-step change can temporarily leave the envelope.
+function preflightProposal(tree: SDFNodeUI | null, parameters: NamedParameter[]): SDFNodeUI | null {
+  const resolved = resolveTreeFormulas(tree, parameters);
+  const root = resolved && toSDFNode(resolved);
+  if (root) validateModelingEnvelope(root);
+  return resolved;
+}
+
 /** Build and validate a proposal without touching the live model store. */
 export function buildModelProposal(parsed: ParsedResponse, base: SDFNodeUI | null, parameters: NamedParameter[] = []): ModelProposal {
   if (!parsed) throw new Error('The response did not contain a model change');
   if (parsed.action === 'replace') {
-    const tree = decodeTree(parsed.tree);
+    const tree = preflightProposal(decodeTree(parsed.tree), parameters);
     return { tree, baseHash: treeHash(base, parameters), summary: ['Replace the model'], affectedNodeIds: tree ? [tree.id] : [] };
   }
   if (!base) throw new Error('There is no model to modify');
@@ -135,7 +146,8 @@ export function buildModelProposal(parsed: ParsedResponse, base: SDFNodeUI | nul
     candidate = applyModification(candidate, change, summary, affected);
     candidate = decodeTree(candidate, { repairMissingIds: true });
   }
-  return { tree: candidate, baseHash: treeHash(base, parameters), summary, affectedNodeIds: [...affected] };
+  const tree = preflightProposal(candidate, parameters);
+  return { tree, baseHash: treeHash(base, parameters), summary, affectedNodeIds: [...affected] };
 }
 
 function applyModification(
@@ -356,7 +368,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set({ proposalError: 'The model changed after this proposal was created. Ask the assistant to try again.' });
       return;
     }
-    useModelerStore.getState().setTree(proposal.tree);
+    let tree: SDFNodeUI | null;
+    try {
+      tree = preflightProposal(decodeTree(proposal.tree), model.namedParameters);
+    } catch (error) {
+      set({ proposalError: error instanceof Error ? error.message : 'The proposed model change is invalid' });
+      return;
+    }
+    model.setTree(tree);
     set({ pendingProposal: null, proposalError: null });
     zoomToFitAfterEval();
   },
@@ -517,7 +536,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (parsed) {
         try {
           const proposal = buildModelProposal(parsed, currentTree, currentModel.namedParameters);
-          proposal.tree = resolveTreeFormulas(proposal.tree, currentModel.namedParameters);
           proposal.source = { model: state.model, selection, images: images?.length ?? 0, tools };
           set({ pendingProposal: proposal, proposalError: null });
         } catch (error) {
