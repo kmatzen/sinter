@@ -289,10 +289,27 @@ describe('chatStore.sendMessage', () => {
     expect(useModelerStore.getState().tree?.params.height).toBe(30);
     expect(useChatStore.getState().proposalError).toMatch(/changed after/);
     expect(lastMessage().actionError).toMatch(/changed after/);
-    expect(useChatStore.getState().pendingProposal).toBeNull();
+    expect(useChatStore.getState().pendingProposal?.source?.model).toBe(useChatStore.getState().model);
     respondWith(['Okay.']);
     await useChatStore.getState().retryLast();
     expect(streamLLMMessage.mock.lastCall![0].messages[0].content).toMatch(/current tree/);
+  });
+
+  it('clears the rejection if undo restores the proposal base and Apply succeeds', async () => {
+    const base = { id: 'a', kind: 'box', label: 'Box', params: { width: 10, height: 10, depth: 10 }, children: [], enabled: true };
+    useModelerStore.getState().resetDocument(base, 'Model');
+    const edit = JSON.stringify({ action: 'modify', changes: [{ update: 'a', params: { width: 20 } }] });
+    respondWith([edit]);
+    await useChatStore.getState().sendMessage('resize it');
+    useModelerStore.getState().updateNodeParams('a', { height: 30 });
+    useChatStore.getState().applyProposal();
+    expect(lastMessage().actionError).toMatch(/changed after/);
+    useModelerStore.getState().undo();
+    useChatStore.getState().applyProposal();
+    expect(useModelerStore.getState().tree?.params).toEqual({ width: 20, height: 10, depth: 10 });
+    expect(useChatStore.getState().pendingProposal).toBeNull();
+    expect(lastMessage().actionError).toBeUndefined();
+    expect(localStorage.getItem('sinter_chat_messages')).not.toContain('changed after');
   });
 
   it('refuses a proposal after formula definitions change even when geometry is numerically equal', async () => {

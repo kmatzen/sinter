@@ -242,14 +242,17 @@ function toProviderMessage(message: ChatMessage): ChatMessage {
   return { role: 'assistant', content };
 }
 
-function closeProposal(state: ChatState, error: string | null) {
+function recordReview(state: ChatState, outcome: 'applied' | 'discarded' | { error: string }) {
+  const error = typeof outcome === 'object' ? outcome.error : undefined;
   const messages = state.messages.slice();
   const last = messages[messages.length - 1];
-  if (state.pendingProposal && last?.role === 'assistant') {
-    messages[messages.length - 1] = error ? { ...last, actionError: error } : { ...last, discarded: true };
+  if (state.pendingProposal && last?.role === 'assistant' && (outcome !== 'applied' || last.actionError)) {
+    messages[messages.length - 1] = { ...last, actionError: error, discarded: outcome === 'discarded' || undefined };
     saveMessages(messages);
   }
-  return { messages, pendingProposal: null, proposalError: error };
+  // A failed Apply leaves the sources available for review. Users can undo
+  // the conflicting change and try again against the original base.
+  return { messages, pendingProposal: error ? state.pendingProposal : null, proposalError: error ?? null };
 }
 
 function loadMessages(key = activeConversationKey): ChatMessage[] {
@@ -385,7 +388,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   toggleOpen: () => set((s) => ({ isOpen: !s.isOpen })),
   clearMessages: () => { set({ messages: [], pendingProposal: null, proposalError: null }); saveMessages([]); },
-  discardProposal: () => set(s => closeProposal(s, null)),
+  discardProposal: () => set(s => recordReview(s, 'discarded')),
   setAttachViewport: (enabled) => set({ attachViewport: enabled }),
   stopGeneration: () => {
     activeRequest?.controller.abort();
@@ -416,18 +419,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!proposal) return;
     const model = useModelerStore.getState();
     if (treeHash(model.tree, model.namedParameters) !== proposal.baseHash) {
-      set(s => closeProposal(s, 'The model changed after this proposal was created. Ask the assistant to try again.'));
+      set(s => recordReview(s, { error: 'The model changed after this proposal was created. Ask the assistant to try again.' }));
       return;
     }
     let tree: SDFNodeUI | null;
     try {
       tree = preflightProposal(decodeTree(proposal.tree), model.namedParameters);
     } catch (error) {
-      set(s => closeProposal(s, error instanceof Error ? error.message : 'The proposed model change is invalid'));
+      set(s => recordReview(s, { error: error instanceof Error ? error.message : 'The proposed model change is invalid' }));
       return;
     }
     model.setTree(tree);
-    set({ pendingProposal: null, proposalError: null });
+    set(s => recordReview(s, 'applied'));
     zoomToFitAfterEval();
   },
 

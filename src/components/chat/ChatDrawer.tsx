@@ -117,7 +117,9 @@ export function ChatDrawer() {
             <MessageText message={msg} streaming={isLoading && i === messages.length - 1 && msg.role === 'assistant'} />
             {(msg.parseFailed || msg.actionError) && (
               <div className="mt-2 pt-2 flex items-center gap-2" style={{ borderTop: '1px solid var(--border-subtle)' }}>
-                {msg.actionError ? (
+                {msg.actionError && pendingProposal && i === messages.length - 1 ? (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>No changes were applied.</span>
+                ) : msg.actionError ? (
                   <span role="alert" className="text-[11px] break-words min-w-0" style={{ color: 'var(--accent-red)' }}>
                     Edit rejected. {msg.actionError}
                   </span>

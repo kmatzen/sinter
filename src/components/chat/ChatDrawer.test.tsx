@@ -58,6 +58,21 @@ describe('AI model proposal preview', () => {
     expect(container.textContent).not.toMatch(/"action"|"radius"|```/);
   });
 
+  it('keeps a stale proposal open with one warning and a way to retry', () => {
+    useChatStore.setState({ messages: [
+      { role: 'user', content: 'Resize the plate' },
+      { role: 'assistant', content: 'I proposed a wider plate.' },
+    ] });
+    render(<ChatDrawer />);
+    fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(screen.getByRole('alert')).toHaveTextContent('model changed');
+    expect(screen.getByText('Review proposed model changes')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+  });
+
   it('removes the old padded caption without stripping user-authored attachment text', () => {
     const caption = '[Attached: Model bounding box: 40.8 x 25.9 x 19.6 mm (W x H x D). 4 views attached: current viewport, front, right, top.]';
     useChatStore.setState({
