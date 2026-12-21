@@ -57,4 +57,20 @@ describe('AI model proposal preview', () => {
     expect(screen.getByRole('button', { name: 'Retry' })).toBeVisible();
     expect(container.textContent).not.toMatch(/"action"|"radius"|```/);
   });
+
+  it('removes the old padded caption without stripping user-authored attachment text', () => {
+    const caption = '[Attached: Model bounding box: 40.8 x 25.9 x 19.6 mm (W x H x D). 4 views attached: current viewport, front, right, top.]';
+    useChatStore.setState({
+      pendingProposal: null,
+      messages: [
+        { role: 'user', content: caption + '\n\nMake it wider' },
+        { role: 'assistant', content: 'By how much?' },
+        { role: 'user', content: '[Attached: notes]\n\nBy 3 mm' },
+      ],
+    });
+    const { container } = render(<ChatDrawer />);
+    expect(screen.getByText('Make it wider')).toBeVisible();
+    expect(container.textContent).not.toContain('40.8');
+    expect(container.textContent).toContain('[Attached: notes]');
+  });
 });

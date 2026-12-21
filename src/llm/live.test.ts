@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { streamLLMMessage } from './llmService';
 import { buildSystemPrompt } from './systemPrompt';
 import { parseResponse } from './parseResponse';
+import { buildModelProposal } from '../store/chatStore';
 import { getProvider, isProviderId } from './providers';
 import { toSDFNode } from '../worker/sdf/convert';
 import { computeBounds } from '../worker/sdf/bounds';
@@ -35,6 +36,7 @@ import type { SDFNodeUI } from '../types/operations';
  *
  *   SINTER_LIVE_PROVIDER   anthropic | openai | openrouter   (default: openrouter)
  *   SINTER_LIVE_MODEL      overrides the provider's default model
+ *   SINTER_LIVE_ENDPOINT   overrides the provider origin for a local model
  *
  * These are live-model assertions, so they are written against *capability*,
  * not exact output: that a cube asked for in millimetres comes back the size
@@ -55,6 +57,7 @@ async function ask(prompt: string, currentTree: SDFNodeUI | null = null) {
       systemPrompt: buildSystemPrompt(currentTree),
       messages: [{ role: 'user', content: prompt }],
       apiKey: API_KEY,
+      apiEndpoint: process.env.SINTER_LIVE_ENDPOINT,
       model: MODEL,
       provider: PROVIDER,
     },
@@ -138,7 +141,7 @@ describe.skipIf(!API_KEY)(`live model (${PROVIDER} / ${MODEL})`, () => {
    */
   it('edits the model it is given rather than starting over', async () => {
     const existing: SDFNodeUI = {
-      id: 'root', kind: 'box', label: 'Box',
+      id: 'case-panel-7', kind: 'box', label: 'Box',
       params: { width: 20, height: 20, depth: 20 },
       children: [], enabled: true,
     };
@@ -146,17 +149,10 @@ describe.skipIf(!API_KEY)(`live model (${PROVIDER} / ${MODEL})`, () => {
     const { text, parsed } = await ask('Make it 40mm wide. Leave the other dimensions alone.', existing);
     expect(parsed, `model replied with no usable JSON:\n${text.slice(0, 600)}`).not.toBeNull();
 
-    if (parsed!.action === 'modify') {
-      // A modify action names the node and the new params; the store applies it.
-      const widths = parsed!.changes.flatMap((c) => Object.entries(c.params))
-        .filter(([k]) => k === 'width').map(([, v]) => v);
-      expect(widths, `no width in changes: ${JSON.stringify(parsed!.changes)}`).toContain(40);
-    } else {
-      const [x, , z] = sizeOf(parsed!.tree);
-      expect(x).toBeCloseTo(40, 0);
-      // The untouched axis stayed put — a model that rebuilds from scratch and
-      // silently rescales everything is a worse outcome than one that refuses.
-      expect(z).toBeCloseTo(20, 0);
-    }
+    // A width in the reply is insufficient. Placeholder IDs and unrelated
+    // changes must pass the same validation as a proposal in the editor.
+    const proposal = buildModelProposal(parsed, existing);
+    expect(proposal.tree?.id).toBe(existing.id);
+    expect(sizeOf(proposal.tree!)).toEqual([40, 20, 20]);
   });
 });

@@ -198,6 +198,7 @@ class WorkerBridge {
         textures: msg.textures || [],
         bbMin: msg.bbMin,
         bbMax: msg.bbMax,
+        geometryBounds: msg.geometryBounds,
         hasWarn: !!msg.hasWarn,
       });
       return;

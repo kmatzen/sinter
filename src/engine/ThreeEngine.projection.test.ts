@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ThreeEngine, interactivePixelRatio, viewportChangeAffectsCanvas } from './ThreeEngine';
-import { useModelerStore } from '../store/modelerStore';
+import { getVisibleGeometryBounds, useModelerStore, type SDFDisplayData } from '../store/modelerStore';
 import { useViewportStore } from '../store/viewportStore';
 
 function harness() {
@@ -54,9 +54,16 @@ describe('viewport invalidation filtering', () => {
 });
 
 describe('screenshot restoration', () => {
+  const tree = { id: 'box', label: 'Box', kind: 'box', params: { width: 32, height: 18, depth: 12 }, children: [], enabled: true };
+  const display: SDFDisplayData = {
+    bbMin: [-20.4, -12.9625, -9.775], bbMax: [20.4, 12.9625, 9.775],
+    geometryBounds: { min: [-16, -9, -6], max: [16, 9, 6] },
+    glsl: '', paramCount: 0, paramValues: [], textures: [], hasWarn: false,
+  };
   afterEach(() => {
     vi.restoreAllMocks();
-    useModelerStore.setState({ sdfDisplay: null });
+    useModelerStore.setState({ sdfDisplay: null, tree: null, evaluatedTree: null });
+    useViewportStore.setState({ clipEnabled: false });
   });
 
   function captureHarness() {
@@ -68,9 +75,69 @@ describe('screenshot restoration', () => {
       domElement: { toBlob: vi.fn() },
     };
     const outlinePass = { render: vi.fn(), resize: vi.fn() };
-    Object.assign(engine, { gizmo, renderer, outlinePass, sdfMesh: { update: vi.fn() }, drawRuler: vi.fn() });
-    return { engine, controls, gizmo, renderer, outlinePass };
+    Object.assign(engine, { gizmo, renderer, outlinePass, sdfMesh: { update: vi.fn() } });
+    const ctx = {
+      clearRect: vi.fn(), drawImage: vi.fn(), fillText: vi.fn(), translate: vi.fn(), rotate: vi.fn(),
+      save: vi.fn(), restore: vi.fn(), beginPath: vi.fn(), stroke: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(),
+    };
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+    useModelerStore.setState({ tree, evaluatedTree: tree, sdfDisplay: display });
+    return { engine, controls, gizmo, renderer, outlinePass, ctx };
   }
+
+  it.each(['perspective', 'orthographic'] as const)('uses geometry dimensions and orthographic rulers from a %s view', projection => {
+    const { engine, outlinePass, ctx } = captureHarness();
+    engine.setProjection(projection);
+    const live = engine.camera;
+    live.zoom = 1.75;
+    live.updateProjectionMatrix();
+    const saved = live.toJSON();
+    const views: THREE.Camera[] = [];
+    outlinePass.render.mockImplementation(() => views.push(engine.camera.clone()));
+    const ticks: { view: number; value: number; x: number; y: number }[] = [];
+    ctx.fillText.mockImplementation((text: string, x: number, y: number) => {
+      if (Number.isFinite(Number(text))) {
+        ticks.push({ view: views.length - 1, value: Number(text), x, y: x === 0 ? ctx.translate.mock.lastCall![1] : y });
+      }
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/webp;base64,AAA');
+
+    const capture = engine.captureMultiView()!;
+    expect(capture.images).toHaveLength(4);
+    expect(capture.description).toContain('Estimated visible bounds: 32 x 18 x 12 mm');
+    expect(capture.description).not.toMatch(/40\.8|25\.9|19\.6/);
+    expect(capture.description).toContain(`current orientation (${projection})`);
+    expect(views[0].type).toBe(live.type);
+    for (const view of [1, 2, 3]) {
+      expect(views[view]).toBeInstanceOf(THREE.OrthographicCamera);
+      const labels = ticks.filter(t => t.view === view);
+      expect(labels.some(t => t.x === 0 && t.value > 0)).toBe(true);
+      expect(labels.some(t => t.x !== 0 && t.value > 0)).toBe(true);
+      for (const { value, x, y } of labels) {
+        const point = new THREE.Vector3();
+        if (x === 0) point[view === 3 ? 'z' : 'y'] = value;
+        else point[view === 2 ? 'z' : 'x'] = value;
+        point.project(views[view]);
+        if (x === 0) expect(y).toBeCloseTo(128 * (1 - point.y));
+        else expect(x).toBeCloseTo(128 * (1 + point.x));
+      }
+    }
+    expect(engine.camera).toBe(live);
+    expect(engine.camera.toJSON()).toEqual(saved);
+  });
+
+  it('omits dimensions when stale, missing or invalid instead of using framing padding', () => {
+    const { engine } = captureHarness();
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockReturnValue('data:image/webp;base64,AAA');
+    const state = useModelerStore.getState();
+    for (const change of [{ tree: null }, { evaluatedTree: { ...tree } }, { evaluating: true }, { error: 'failed' }]) {
+      expect(getVisibleGeometryBounds({ ...state, ...change })).toBeUndefined();
+    }
+    for (const geometryBounds of [undefined, { min: [1, 2, 3], max: [0, 2, 3] }, { min: [0, 0, 0], max: [1, 2, Infinity] }] as SDFDisplayData['geometryBounds'][]) {
+      useModelerStore.setState({ sdfDisplay: { ...display, geometryBounds } });
+      expect(engine.captureMultiView()!.description).not.toMatch(/bounds|40\.8/);
+    }
+  });
 
   it.each(['perspective', 'orthographic'] as const)('restores the %s view if a thumbnail fails', (projection) => {
     const { engine, controls, gizmo, renderer, outlinePass } = captureHarness();
@@ -81,12 +148,6 @@ describe('screenshot restoration', () => {
     const saved = camera.toJSON();
     const target = controls.target.clone();
     vi.clearAllMocks();
-    useModelerStore.setState({ sdfDisplay: {
-      bbMin: [-5, -5, -5], bbMax: [5, 5, 5], glsl: '', paramCount: 0, paramValues: [], textures: [], hasWarn: false,
-    } });
-    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
-      clearRect: vi.fn(), drawImage: vi.fn(),
-    } as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL')
       .mockReturnValueOnce('data:image/webp;base64,AAA')
       .mockImplementationOnce(() => { throw new Error('Encoding failed'); });

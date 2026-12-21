@@ -1,12 +1,12 @@
 import { memo, useState, useRef, useEffect } from 'react';
-import { useChatStore, type ChatMessage } from '../../store/chatStore';
+import { useChatStore, userPrompt, type ChatMessage } from '../../store/chatStore';
 import { assistantProse } from '../../llm/assistantText';
 import { Send, RotateCcw, X } from 'lucide-react';
 import { useKeyboardInset } from '../mobile/useKeyboardInset';
 
 // Avoid rescanning large historical replies on every token or keystroke.
 const MessageText = memo(function MessageText({ message, streaming }: { message: ChatMessage; streaming: boolean }) {
-  const text = message.role === 'user' ? message.content : assistantProse(message.content);
+  const text = message.role === 'user' ? userPrompt(message) : assistantProse(message.content);
   return (
     <>
       {text && <div className="whitespace-pre-wrap break-words overflow-hidden">{text}</div>}
@@ -115,9 +115,15 @@ export function ChatDrawer() {
               </div>
             )}
             <MessageText message={msg} streaming={isLoading && i === messages.length - 1 && msg.role === 'assistant'} />
-            {msg.parseFailed && (
+            {(msg.parseFailed || msg.actionError) && (
               <div className="mt-2 pt-2 flex items-center gap-2" style={{ borderTop: '1px solid var(--border-subtle)' }}>
-                <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>Could not apply changes to model</span>
+                {msg.actionError ? (
+                  <span role="alert" className="text-[11px] break-words min-w-0" style={{ color: 'var(--accent-red)' }}>
+                    Edit rejected. {msg.actionError}
+                  </span>
+                ) : (
+                  <span className="text-[11px]" style={{ color: 'var(--text-muted)' }}>No valid model change was received.</span>
+                )}
                 {i === messages.length - 1 && !isLoading && (
                   <button
                     onClick={retryLast}
@@ -127,11 +133,6 @@ export function ChatDrawer() {
                     <RotateCcw size={10} /> Retry
                   </button>
                 )}
-              </div>
-            )}
-            {msg.actionError && (
-              <div role="alert" className="mt-2 text-[11px]" style={{ color: 'var(--accent-red)' }}>
-                Proposed changes rejected: {msg.actionError}
               </div>
             )}
           </div>

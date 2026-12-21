@@ -1,5 +1,5 @@
 import { readToolRequest, runTool, TOOL_LIMIT } from '../llm/agent';
-import { streamProse } from '../llm/assistantText';
+import { assistantProse, streamProse } from '../llm/assistantText';
 import { resolveTreeFormulas } from '../types/formulas';
 import { toSDFNode } from '../worker/sdf/convert';
 import { validateModelingEnvelope } from '../worker/sdf/modelingEnvelope';
@@ -7,7 +7,7 @@ import { create } from 'zustand';
 import { budgetMessages, maxTokensFor, streamLLMMessage } from '../llm/llmService';
 import { buildSystemPrompt } from '../llm/systemPrompt';
 import { parseResponse, type Modification, type ParsedResponse } from '../llm/parseResponse';
-import { useModelerStore } from './modelerStore';
+import { getVisibleGeometryBounds, useModelerStore } from './modelerStore';
 import { getEngineRef } from '../engine/engineRef';
 import { decodeTree } from '../types/documentDecoder';
 import { applyNodeParamPatch } from '../types/parameterSchema';
@@ -18,11 +18,18 @@ import { getProvider, isProviderId, PROVIDER_IDS } from '../llm/providers';
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
-  /** Base64 PNG data URLs of viewport renders, attached to user messages */
+  /** Data URLs of viewport renders, attached to user messages */
   images?: string[];
   /** Set on assistant messages when the response couldn't be parsed into a model action */
   parseFailed?: boolean;
   actionError?: string;
+  discarded?: boolean;
+}
+
+/** Older clients stored the renderer's padded measurements as user text.
+ * Keep the user's words when restoring or replaying those conversations. */
+export function userPrompt(message: ChatMessage): string {
+  return message.content.replace(/^\[Attached: Model bounding box: [^\]\n]*4 views attached: [^\]\n]*\]\n\n/, '');
 }
 
 export interface ModelProposal {
@@ -71,7 +78,7 @@ interface ChatState {
 
   toggleOpen: () => void;
   setApiConfig: (config: ApiConfigUpdate) => void;
-  sendMessage: (content: string) => Promise<void>;
+  sendMessage: (content: string, retry?: ChatMessage) => Promise<void>;
   retryLast: () => Promise<void>;
   clearMessages: () => void;
   applyProposal: () => void;
@@ -200,6 +207,49 @@ function applyModification(
     return updateNode(tree, target.id, () => ({ ...wrapper, children: [target] }));
   }
   throw new Error('The response contains an unsupported change');
+}
+
+// Validation messages can contain model-generated labels, IDs, formulas or
+// arbitrary text from old transcripts. Only send fixed, bounded guidance.
+function proposalFeedback(message: ChatMessage, retry = false): string | undefined {
+  if (message.actionError) {
+    const error = message.actionError;
+    let hint = 'Check the current tree, operator inputs and numeric limits.';
+    if (/bend radius/i.test(error)) hint = 'The bend radius intersects the model. Reduce the angle or increase the extent.';
+    else if (/no empty child input|accepts at most/i.test(error)) hint = 'The parent has no empty child input. Use a compatible wrapper or an available input.';
+    else if (/no longer exists|model changed after/i.test(error)) hint = 'The target or model changed. Use only node IDs in the current tree.';
+    else if (/no model to modify/i.test(error)) hint = 'There is no model to modify. Propose a replacement tree.';
+    else if (/duplicate node id/i.test(error)) hint = 'Give each new node a unique ID.';
+    else if (/modeling envelope/i.test(error)) hint = 'Check the final dimensions, minimum feature sizes and composed scales.';
+    return 'Editor validation rejected this proposal. No changes were applied. ' + hint;
+  }
+  if (message.discarded) return 'The user discarded this proposal. No changes were applied.';
+  if (message.parseFailed && !isLocalNotice(message)) {
+    // The parser also flags ordinary prose. Preserve it on follow-ups.
+    if (!retry && assistantProse(message.content) === message.content.trim()) return;
+    return 'The editor could not parse the proposal. No changes were applied. For a dimension edit, use only a modify action with one update using the exact current node ID and numeric params. Omit label-only updates.';
+  }
+}
+
+function isLocalNotice(message: ChatMessage): boolean {
+  // Also recognize diagnostics saved by earlier versions.
+  return !message.content || /^(?:Error:|Generation stopped|Could not capture the viewport|Please configure your API key|Connect .+ in the settings)/.test(message.content);
+}
+
+function toProviderMessage(message: ChatMessage): ChatMessage {
+  if (message.role === 'user') return { role: 'user', content: userPrompt(message) };
+  const content = proposalFeedback(message) ?? (isLocalNotice(message) ? 'No model change was made.' : message.content);
+  return { role: 'assistant', content };
+}
+
+function closeProposal(state: ChatState, error: string | null) {
+  const messages = state.messages.slice();
+  const last = messages[messages.length - 1];
+  if (state.pendingProposal && last?.role === 'assistant') {
+    messages[messages.length - 1] = error ? { ...last, actionError: error } : { ...last, discarded: true };
+    saveMessages(messages);
+  }
+  return { messages, pendingProposal: null, proposalError: error };
 }
 
 function loadMessages(key = activeConversationKey): ChatMessage[] {
@@ -335,7 +385,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   toggleOpen: () => set((s) => ({ isOpen: !s.isOpen })),
   clearMessages: () => { set({ messages: [], pendingProposal: null, proposalError: null }); saveMessages([]); },
-  discardProposal: () => set({ pendingProposal: null, proposalError: null }),
+  discardProposal: () => set(s => closeProposal(s, null)),
   setAttachViewport: (enabled) => set({ attachViewport: enabled }),
   stopGeneration: () => {
     activeRequest?.controller.abort();
@@ -366,14 +416,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!proposal) return;
     const model = useModelerStore.getState();
     if (treeHash(model.tree, model.namedParameters) !== proposal.baseHash) {
-      set({ proposalError: 'The model changed after this proposal was created. Ask the assistant to try again.' });
+      set(s => closeProposal(s, 'The model changed after this proposal was created. Ask the assistant to try again.'));
       return;
     }
     let tree: SDFNodeUI | null;
     try {
       tree = preflightProposal(decodeTree(proposal.tree), model.namedParameters);
     } catch (error) {
-      set({ proposalError: error instanceof Error ? error.message : 'The proposed model change is invalid' });
+      set(s => closeProposal(s, error instanceof Error ? error.message : 'The proposed model change is invalid'));
       return;
     }
     model.setTree(tree);
@@ -419,7 +469,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
   },
 
-  sendMessage: async (content: string) => {
+  sendMessage: async (content: string, retry?: ChatMessage) => {
     const state = get();
 
     if (!state.apiKey) {
@@ -459,12 +509,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const isCurrent = () => activeRequest?.id === requestId && get().conversationKey === conversationKey;
 
     const images = capture?.images;
-    // Prepend image description to user message so the model understands the visual context
-    const augmentedContent = capture?.description
-      ? `[Attached: ${capture.description}]\n\n${content}`
-      : content;
-
-    const userMessage: ChatMessage = { role: 'user', content: augmentedContent, images };
+    const userMessage: ChatMessage = { role: 'user', content, images };
     // Add user message + empty assistant placeholder for streaming
     const assistantPlaceholder: ChatMessage = { role: 'assistant', content: '' };
     set((s) => {
@@ -476,13 +521,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       const currentModel = useModelerStore.getState();
       const currentTree = currentModel.tree;
-      const display = currentModel.evaluatedTree === currentTree ? currentModel.sdfDisplay : null;
+      const bounds = getVisibleGeometryBounds(currentModel);
       const selection = currentModel.selectedNodeIds;
-      const context = { selection, visibleBoundsMm: display ? [display.bbMin, display.bbMax] : undefined };
-      const systemPrompt = buildSystemPrompt(currentTree, currentModel.namedParameters) +
-        '\nEditor snapshot (visible bounds may include padding or omit hidden parts)\n' + JSON.stringify(context);
+      const selected = selection.length === 1 ? findNode(currentTree, selection[0]) : null;
+      const context = { selection, visibleBoundsMm: bounds ? [bounds.min, bounds.max] : undefined };
+      const systemPrompt = buildSystemPrompt(currentTree, currentModel.namedParameters, selected) +
+        '\nEditor snapshot (estimated visible bounds exclude hidden parts)\n' + JSON.stringify(context);
       const tools: { action: string; result: string }[] = [];
-      const unbudgeted = get().messages.slice(0, -1); // exclude the empty placeholder
+      // A capture and any retry guidance belong to this request only.
+      // Neither is user-authored text to display, persist or send later.
+      const unbudgeted = state.messages.map(toProviderMessage);
+      const caption = capture?.description ? `[Attached: ${capture.description}]` : undefined;
+      const correction = retry && proposalFeedback(retry, true);
+      unbudgeted.push({ ...userMessage, content: [caption, content, correction].filter(Boolean).join('\n\n') });
       const providerDef = getProvider(state.provider);
       let response = '';
       for (;;) {
@@ -535,32 +586,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
         set(s => ({ messages: [...s.messages.slice(0, -1), assistantPlaceholder] }));
       }
 
-      // Keep the original reply for subsequent requests and saved context.
-      // The drawer projects it to prose, including for older conversations.
+      // Commit the reply and its validation result together. A restored
+      // conversation must never mistake a rejected tree for a valid one.
       const parsed = parseResponse(response);
-      const parseFailed = !parsed && response.length > 0;
-      set((s) => {
-        const msgs = s.messages.slice();
-        msgs[msgs.length - 1] = { ...msgs[msgs.length - 1], content: response, parseFailed: parseFailed || undefined };
-        saveMessages(msgs);
-        return { messages: msgs, isLoading: false };
-      });
-
+      let proposal: ModelProposal | null = null;
+      let actionError: string | undefined;
       if (parsed) {
         try {
-          const proposal = buildModelProposal(parsed, currentTree, currentModel.namedParameters);
+          proposal = buildModelProposal(parsed, currentTree, currentModel.namedParameters);
           proposal.source = { model: state.model, selection, images: images?.length ?? 0, tools };
-          set({ pendingProposal: proposal, proposalError: null });
         } catch (error) {
-          const actionError = error instanceof Error ? error.message : 'The proposed model change is invalid';
-          set((s) => {
-            const msgs = [...s.messages];
-            msgs[msgs.length - 1] = { ...msgs[msgs.length - 1], actionError };
-            saveMessages(msgs);
-            return { messages: msgs, pendingProposal: null, proposalError: actionError };
-          });
+          actionError = error instanceof Error ? error.message : 'The proposed model change is invalid';
         }
       }
+      set((s) => {
+        const messages = s.messages.slice();
+        messages[messages.length - 1] = {
+          role: 'assistant', content: response,
+          parseFailed: (!parsed && !!response) || undefined, actionError,
+        };
+        saveMessages(messages);
+        return { messages, isLoading: false, pendingProposal: proposal, proposalError: actionError ?? null };
+      });
     } catch (err: any) {
       if (!isCurrent()) return;
       const stopped = err?.name === 'AbortError';
@@ -587,8 +634,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // Remove the failed assistant message, re-extract the user content
     const userMsg = messages[messages.length - 2];
     if (userMsg.role !== 'user') return;
-    // Strip the "[Attached: ...]" prefix to get the original user text
-    const content = userMsg.content.replace(/^\[Attached:[^\]]*\]\n\n/, '');
+    const content = userPrompt(userMsg);
     // Remove the last two messages (user + failed assistant)
     set((s) => {
       const msgs = s.messages.slice(0, -2);
@@ -596,7 +642,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return { messages: msgs };
     });
     // Re-send
-    await get().sendMessage(content);
+    await get().sendMessage(content, last);
   },
 }));
 
