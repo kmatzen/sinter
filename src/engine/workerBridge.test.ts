@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { WorkerRequest } from '../types/geometry';
+import type { WorkerRequest, WorkerResponse } from '../types/geometry';
 
 /**
  * Regression tests for the WorkerBridge protocol.
@@ -81,6 +81,29 @@ beforeEach(async () => {
 });
 
 describe('WorkerBridge channels', () => {
+  it('carries unpadded geometry from the viewport worker independently of render bounds', async () => {
+    const worker = {
+      onmessage: (_event: { data: WorkerRequest }) => {},
+      postMessage: (msg: WorkerResponse) => evalWorker.emit(msg),
+    };
+    vi.stubGlobal('self', worker);
+    try {
+      await import('../worker/sdfWorker');
+      const box = { id: 'box', kind: 'box', label: 'Box', children: [], enabled: true, params: { width: 32, height: 18, depth: 12 } };
+      const result = bridge.evaluate({
+        id: 'union', kind: 'union', label: 'Union', enabled: true, params: { smooth: 0 },
+        children: [box, { ...box, id: 'hidden', enabled: false, params: { ...box.params, width: 100 } }],
+      });
+      worker.onmessage({ data: evalWorker.sent[0] });
+      const display = await result;
+      expect(display?.geometryBounds).toEqual({ min: [-16, -9, -6], max: [16, 9, 6] });
+      expect(display!.bbMin[0]).toBeLessThan(-16);
+      expect(display!.bbMax[0]).toBeGreaterThan(16);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('sends evaluates and exports to different workers', async () => {
     void bridge.evaluate(null);
     void bridge.exportSTL(null);

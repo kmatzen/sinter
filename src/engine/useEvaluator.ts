@@ -106,6 +106,9 @@ export function optimisticUniformDisplay(
       return {
         ...current,
         paramValues: fastPatch.paramValues,
+        // Nested edits only compute local subtree bounds. Drop stale dimensions
+        // until the worker has evaluated the whole projected tree.
+        geometryBounds: edits?.[0] === tree ? fastPatch.bounds[0] : undefined,
         bbMin: current.bbMin.map((value, axis) => Math.min(value, min[axis] - margin)) as [number, number, number],
         bbMax: current.bbMax.map((value, axis) => Math.max(value, max[axis] + margin)) as [number, number, number],
       };
@@ -131,6 +134,7 @@ export function optimisticUniformDisplay(
       paramSourceIds: compiled.paramSourceIds,
       textures: compiled.textures,
       hasWarn: compiled.hasWarn,
+      geometryBounds: bounds,
       bbMin: current.bbMin.map((value, axis) => Math.min(value, bounds.min[axis] - margin)) as [number, number, number],
       bbMax: current.bbMax.map((value, axis) => Math.max(value, bounds.max[axis] + margin)) as [number, number, number],
     };

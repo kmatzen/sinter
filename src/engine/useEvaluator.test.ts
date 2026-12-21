@@ -95,6 +95,7 @@ describe('useEvaluator', () => {
     expect(preview!.paramValues).not.toEqual(current.paramValues);
     expect(preview!.bbMin[0]).toBeLessThan(-70);
     expect(preview!.bbMax[0]).toBeGreaterThan(70);
+    expect(preview!.geometryBounds).toEqual({ min: [-70, -15, -25], max: [70, 15, 25] });
   });
 
   it('refreshes bend limits when dragging a child transform', () => {
@@ -150,9 +151,23 @@ describe('useEvaluator', () => {
     expect(owned).toHaveLength(16);
     expect(owned[0]).toBe(9);
     expect(owned.slice(1, 3)).toEqual([2, 3]);
+    expect(preview!.geometryBounds).toEqual({ min: [4, -3, -2], max: [14, 7, 8] });
     const repeated = optimisticUniformDisplay(translatedSphere(9), preview!, ['move-1'], false, first);
     expect(repeated!.bbMin).toEqual(preview!.bbMin);
     expect(repeated!.bbMax).toEqual(preview!.bbMax);
+  });
+
+  it('drops stale whole-model dimensions when a drag only computes subtree bounds', () => {
+    const move = translatedSphere(0);
+    const first = { id: 'union', kind: 'union', label: 'Union', params: { smooth: 0 }, enabled: true, children: [box(), move] };
+    const next = { ...first, children: [first.children[0], { ...move, params: { ...move.params, x: 100 } }] };
+    const current: SDFDisplayData = {
+      ...display, ...generateSDFFunction(toSDFNode(first)!, { hotSourceIds: [move.id] }),
+      geometryBounds: { min: [-50, -15, -25], max: [50, 15, 25] },
+    };
+    const preview = optimisticUniformDisplay(next, current, [move.id], false, first);
+    expect(preview).not.toBeNull();
+    expect(preview!.geometryBounds).toBeUndefined();
   });
 
   it('evaluates a tree that was already in the store when it mounted (#68)', async () => {

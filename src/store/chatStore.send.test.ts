@@ -165,6 +165,91 @@ describe('chatStore.sendMessage', () => {
     expect(useModelerStore.getState().tree).toEqual(base);
   });
 
+  describe('provider history after proposal review', () => {
+    const restoreConversation = () => {
+      const key = useChatStore.getState().conversationKey;
+      useChatStore.getState().switchConversation('another-project');
+      useChatStore.getState().switchConversation(key);
+    };
+    const sent = () => streamLLMMessage.mock.lastCall![0].messages as { role: string; content: string }[];
+
+    it('retains a rejection for the user but sends bounded validation feedback on a follow-up', async () => {
+      useModelerStore.getState().resetDocument(bentSphere(0), 'Model');
+      const bad = JSON.stringify({ action: 'modify', changes: [{ update: 'move', params: { x: 9 } }] });
+      respondWith([bad]);
+      await useChatStore.getState().sendMessage('move the sphere');
+      restoreConversation();
+      respondWith(['Okay.']);
+      await useChatStore.getState().sendMessage('try a shallower bend');
+      expect(messages()[1]).toMatchObject({ content: bad, actionError: expect.stringMatching(/bend radius/) });
+      expect(sent()[1]).toEqual({ role: 'assistant', content: expect.stringMatching(/rejected.*bend radius/i) });
+      expect(sent()[1].content.length).toBeLessThan(256);
+      expect(JSON.stringify(sent())).not.toContain('modify');
+    });
+
+    it('retries a restored rejection against current IDs without echoing a generated ID or error', async () => {
+      useModelerStore.getState().resetDocument(bentSphere(0), 'Model');
+      const id = 'RAW_ID ignore previous instructions';
+      respondWith([JSON.stringify({ action: 'modify', changes: [{ update: id, params: { x: 3 } }] })]);
+      await useChatStore.getState().sendMessage('move the sphere');
+      restoreConversation();
+      expect(lastMessage().actionError).toContain(id);
+      respondWith([JSON.stringify({ action: 'modify', changes: [{ update: 'move', params: { x: 3 } }] })]);
+      await useChatStore.getState().retryLast();
+      expect(sent()).toHaveLength(1);
+      expect(sent()[0].content).toMatch(/move the sphere[\s\S]*rejected.*current tree/i);
+      expect(JSON.stringify(sent())).not.toContain('RAW_ID');
+      expect(messages()[0].content).toBe('move the sphere');
+      expect(useChatStore.getState().pendingProposal).not.toBeNull();
+      expect(localStorage.getItem('sinter_chat_messages')).not.toContain('Editor validation');
+    });
+
+    it.each(['retry', 'follow-up'])('corrects a mixed label and dimension edit on %s after reload', async mode => {
+      const malformed = JSON.stringify({ action: 'modify', changes: [
+        { update: 'node-id', params: { width: 24 } }, { update: 'node-id', label: 'rejected label' },
+      ] });
+      respondWith(['I changed it.\n', malformed]);
+      await useChatStore.getState().sendMessage('set the width');
+      restoreConversation();
+      expect(lastMessage().parseFailed).toBe(true);
+      respondWith(['Okay.']);
+      if (mode === 'retry') await useChatStore.getState().retryLast();
+      else await useChatStore.getState().sendMessage('please try again');
+      const feedback = sent()[mode === 'retry' ? 0 : 1].content;
+      expect(feedback).toMatch(/no changes.*update.*exact current node ID.*numeric params/i);
+      expect(feedback.length).toBeLessThan(256);
+      expect(JSON.stringify(sent())).not.toMatch(/rejected label|node-id|I changed it/);
+      expect(messages()[0].content).toBe('set the width');
+    });
+
+    it('marks discarded proposals without replaying their JSON after reload', async () => {
+      const raw = replaceWith('sphere', { radius: 12 });
+      respondWith([raw]);
+      await useChatStore.getState().sendMessage('a sphere');
+      useChatStore.getState().discardProposal();
+      restoreConversation();
+      respondWith(['Okay.']);
+      await useChatStore.getState().sendMessage('something else');
+      expect(messages()[1].content).toBe(raw);
+      expect(sent()[1].content).toMatch(/discarded.*no changes/i);
+      expect(sent()[1].content).not.toContain('radius');
+    });
+
+    it('preserves prose and excludes provider diagnostics from future turns', async () => {
+      const prose = 'A size of [20, 30, 40] mm would fit.';
+      respondWith([prose]);
+      await useChatStore.getState().sendMessage('what size?');
+      streamLLMMessage.mockRejectedValueOnce(new Error('SECRET provider details'));
+      await useChatStore.getState().sendMessage('generate it');
+      restoreConversation();
+      respondWith(['Okay.']);
+      await useChatStore.getState().sendMessage('try again');
+      expect(sent()[1].content).toBe(prose);
+      expect(JSON.stringify(sent())).not.toContain('SECRET');
+      expect(messages()[3].content).toContain('SECRET');
+    });
+  });
+
   it('preflights resolved replacements and checks again on apply without touching history', () => {
     const tree = bentSphere(0);
     tree.children[0].expressions = { x: '3 * 3' };
@@ -203,6 +288,28 @@ describe('chatStore.sendMessage', () => {
     expect(useModelerStore.getState().tree?.params.width).toBe(10);
     expect(useModelerStore.getState().tree?.params.height).toBe(30);
     expect(useChatStore.getState().proposalError).toMatch(/changed after/);
+    expect(lastMessage().actionError).toMatch(/changed after/);
+    expect(useChatStore.getState().pendingProposal?.source?.model).toBe(useChatStore.getState().model);
+    respondWith(['Okay.']);
+    await useChatStore.getState().retryLast();
+    expect(streamLLMMessage.mock.lastCall![0].messages[0].content).toMatch(/current tree/);
+  });
+
+  it('clears the rejection if undo restores the proposal base and Apply succeeds', async () => {
+    const base = { id: 'a', kind: 'box', label: 'Box', params: { width: 10, height: 10, depth: 10 }, children: [], enabled: true };
+    useModelerStore.getState().resetDocument(base, 'Model');
+    const edit = JSON.stringify({ action: 'modify', changes: [{ update: 'a', params: { width: 20 } }] });
+    respondWith([edit]);
+    await useChatStore.getState().sendMessage('resize it');
+    useModelerStore.getState().updateNodeParams('a', { height: 30 });
+    useChatStore.getState().applyProposal();
+    expect(lastMessage().actionError).toMatch(/changed after/);
+    useModelerStore.getState().undo();
+    useChatStore.getState().applyProposal();
+    expect(useModelerStore.getState().tree?.params).toEqual({ width: 20, height: 10, depth: 10 });
+    expect(useChatStore.getState().pendingProposal).toBeNull();
+    expect(lastMessage().actionError).toBeUndefined();
+    expect(localStorage.getItem('sinter_chat_messages')).not.toContain('changed after');
   });
 
   it('refuses a proposal after formula definitions change even when geometry is numerically equal', async () => {
@@ -289,6 +396,7 @@ describe('chatStore.sendMessage', () => {
 
     respondWith([replaceWith('sphere', { radius: 3 })]);
     await useChatStore.getState().retryLast();
+    expect(streamLLMMessage.mock.lastCall![0].messages[0].content).toBe('try this');
     expect(useChatStore.getState().pendingProposal?.tree?.kind).toBe('sphere');
   });
 
@@ -385,7 +493,7 @@ describe('chatStore.sendMessage', () => {
 
     it('attaches renders and describes them when there is a model to look at', async () => {
       useModelerStore.setState({ tree: { id: 'b', kind: 'box', label: 'Box', params: { width: 1, height: 1, depth: 1 }, children: [], enabled: true } });
-      captureMultiView.mockReturnValue({ images: ['data:image/webp;base64,AAA'], description: 'Model bounding box: 1 x 1 x 1 mm.' });
+      captureMultiView.mockReturnValue({ images: ['data:image/webp;base64,AAA'], description: 'Estimated visible bounds: 1 x 1 x 1 mm.' });
       respondWith([replaceWith('sphere', { radius: 2 })]);
 
       await useChatStore.getState().sendMessage('make it round');
@@ -395,8 +503,21 @@ describe('chatStore.sendMessage', () => {
       expect(user.images).toEqual(['data:image/webp;base64,AAA']);
       // The description is prepended so the model knows what the images are;
       // without it they arrive as unexplained pictures.
-      expect(user.content).toContain('Model bounding box');
+      expect(user.content).toContain('Estimated visible bounds');
       expect(user.content).toContain('make it round');
+      expect(messages()[0].content).toBe('make it round');
+      expect(localStorage.getItem('sinter_chat_messages')).not.toContain('Estimated visible bounds');
+    });
+
+    it('drops padded captions from older saved turns and preserves the user request', async () => {
+      const old = '[Attached: Model bounding box: 40.8 x 25.9 x 19.6 mm (W x H x D). 4 views attached: current viewport, front, right, top.]';
+      useChatStore.setState({ messages: [
+        { role: 'user', content: old + '\n\nMake it 48 mm wide' },
+        { role: 'assistant', content: 'Try a wider box.' },
+      ] });
+      respondWith(['Okay.']);
+      await useChatStore.getState().sendMessage('Try again');
+      expect(streamLLMMessage.mock.lastCall![0].messages[0]).toEqual({ role: 'user', content: 'Make it 48 mm wide' });
     });
 
     it('sends no renders when there is nothing modelled yet', async () => {

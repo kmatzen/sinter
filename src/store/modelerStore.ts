@@ -3,6 +3,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { NamedParameter, ParameterUnit, SDFNodeUI } from '../types/operations';
 import { NODE_LABELS, NODE_DEFAULTS, NODE_KINDS, expectedChildren } from '../types/operations';
 import type { TriangulatedMesh } from '../types/geometry';
+import type { BBox } from '../worker/sdf/types';
 import { applyNodeParamPatch, normalizeNodeParams, normalizeTreeParams } from '../types/parameterSchema';
 import { decodeProjectDocument, decodeTree } from '../types/documentDecoder';
 import { FormulaError, parameterUnitFor, resolveNodeFormulas, resolveTreeFormulas } from '../types/formulas';
@@ -23,6 +24,8 @@ export interface SDFDisplayData {
   textures: { name: string; width: number; height: number; data: number[] }[];
   bbMin: [number, number, number];
   bbMax: [number, number, number];
+  /** Estimated viewport geometry before the worker expands bbMin/bbMax for rendering. */
+  geometryBounds?: BBox;
   hasWarn: boolean;
 }
 
@@ -30,6 +33,15 @@ interface NodeSelection {
   /** Ordered selection, with selectedNodeId as the explicit primary selection. */
   selectedNodeIds: string[];
   selectedNodeId: string | null;
+}
+
+/** The last display can outlive a pending or failed edit. Only report
+ * dimensions associated with the current, successfully evaluated model. */
+export function getVisibleGeometryBounds(state: ModelerState): BBox | undefined {
+  if (!state.tree || state.evaluatedTree !== state.tree || state.evaluating || state.error) return;
+  const bounds = state.sdfDisplay?.geometryBounds;
+  if (!bounds || !bounds.max.every((max, i) => max > bounds.min[i] && Number.isFinite(max - bounds.min[i]))) return;
+  return bounds;
 }
 
 interface ModelerState extends NodeSelection {

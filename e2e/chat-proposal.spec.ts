@@ -132,3 +132,59 @@ test('attaching four viewport images to a follow-up keeps the model visible with
   await page.screenshot({ path: testInfo.outputPath('chat-after.png') });
   expect(after.equals(before), 'The settled viewport should survive capture').toBe(true);
 });
+
+test('a rejected screenshot edit retries with current dimensions and no failed JSON', async ({ page }, testInfo) => {
+  const box = {
+    id: 'base-42', kind: 'box', label: 'Box', params: { width: 32, height: 18, depth: 12 },
+    enabled: true, children: [],
+  };
+  const resize = (id: string) => JSON.stringify({ action: 'modify', changes: [{ update: id, params: { width: 48 } }] });
+  await mockChat(page, [JSON.stringify({ action: 'replace', tree: box })], [resize('node-id')], [resize(box.id)],
+    [JSON.stringify({ action: 'modify', changes: [{ update: box.id, params: { height: 24 } }] })]);
+  await page.goto('/app');
+  await page.getByRole('button', { name: 'Toggle AI Chat' }).click();
+  const prompt = page.getByPlaceholder('Describe your model...');
+  const send = page.getByRole('button', { name: 'Send message' });
+  const apply = page.getByRole('button', { name: 'Apply', exact: true });
+  const attach = page.getByRole('checkbox', { name: 'Attach viewport images' });
+  const saved = page.getByText('Saved locally', { exact: true });
+  const requestFor = async (button: typeof send) => {
+    const request = page.waitForRequest('**/v1/messages');
+    await button.click();
+    return (await request).postDataJSON();
+  };
+  await prompt.fill('Make a box');
+  await send.click();
+  await apply.click();
+  await expect(saved).toBeVisible();
+  await attach.check();
+  await prompt.fill('Make it 48 mm wide');
+  const first = await requestFor(send);
+  expect(first.system).toContain('"visibleBoundsMm":[[-16,-9,-6],[16,9,6]]');
+  expect(first.system).toContain('"update":"base-42"');
+  expect(first.system).not.toMatch(/node-id|parent-id/);
+  expect(first.messages.at(-1).content.at(-1).text).toContain('32 x 18 x 12 mm');
+  await expect(page.getByRole('alert')).toContainText('no longer exists');
+  await expect(apply).toBeHidden();
+  await expect(page.getByText('Make it 48 mm wide', { exact: true })).toBeVisible();
+  await page.screenshot({ path: testInfo.outputPath('invalid-edit.png') });
+
+  const retry = await requestFor(page.getByRole('button', { name: 'Retry' }));
+  expect(retry.messages).toHaveLength(first.messages.length);
+  expect(retry.messages.at(-1).content).toHaveLength(5);
+  const correction = retry.messages.at(-1).content.at(-1).text;
+  expect(correction).toContain('32 x 18 x 12 mm');
+  expect(correction).toMatch(/Make it 48 mm wide[\s\S]*No changes were applied/);
+  expect(JSON.stringify(retry.messages)).not.toContain('node-id');
+  await expect(page.getByText('Update Box')).toBeVisible();
+  await expect(page.getByText('Make it 48 mm wide', { exact: true })).toHaveCount(1);
+  await page.screenshot({ path: testInfo.outputPath('corrected-edit.png') });
+  await apply.click();
+  await expect(saved).toBeVisible();
+  await prompt.fill('Now make it 24 mm high');
+  const next = await requestFor(send);
+  expect(next.messages.at(-1).content.at(-1).text).toContain('48 x 18 x 12 mm');
+  expect(next.messages.at(-1).content[0].source.data).not.toBe(first.messages.at(-1).content[0].source.data);
+  expect(next.messages.at(-3).content).toBe('Make it 48 mm wide');
+  expect(next.system).toContain('"visibleBoundsMm":[[-24,-9,-6],[24,9,6]]');
+});

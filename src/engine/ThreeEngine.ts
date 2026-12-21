@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { useModelerStore } from '../store/modelerStore';
+import { getVisibleGeometryBounds, useModelerStore } from '../store/modelerStore';
 import { useTreeUiStore } from '../store/treeUiStore';
 import { useViewportStore } from '../store/viewportStore';
 import { SdfMesh } from './SdfMesh';
@@ -813,31 +813,32 @@ export class ThreeEngine {
 
   /** Capture the current orientation and three axis views as image data URLs. */
   captureMultiView(size = 256): { images: string[]; description: string } | null {
-    const sdfDisplay = useModelerStore.getState().sdfDisplay;
+    const model = useModelerStore.getState();
+    const { sdfDisplay } = model;
     if (!sdfDisplay) return null;
 
-    // Compute scene center and radius from bounding box
+    // The padded display envelope keeps the silhouette safely in frame.
+    // It includes empty grid cells and margins on every face.
     const bbMin = new THREE.Vector3(...sdfDisplay.bbMin);
     const bbMax = new THREE.Vector3(...sdfDisplay.bbMax);
     const center = new THREE.Vector3().addVectors(bbMin, bbMax).multiplyScalar(0.5);
     const radius = bbMin.distanceTo(bbMax) * 0.5;
+    if (!Number.isFinite(radius) || radius <= 0) return null;
     const dist = radius * 2.5;
-
-    const dimX = (bbMax.x - bbMin.x).toFixed(1);
-    const dimY = (bbMax.y - bbMin.y).toFixed(1);
-    const dimZ = (bbMax.z - bbMin.z).toFixed(1);
+    const half = Math.max(radius * 1.2, 0.05);
+    const projection = this.camera instanceof THREE.PerspectiveCamera ? 'perspective' : 'orthographic';
 
     const fitDir = new THREE.Vector3().subVectors(this.camera.position, this.controls.target);
     if (fitDir.lengthSq() < 1e-6) fitDir.set(1, 0.8, 1);
     fitDir.normalize();
     const fitPos = new THREE.Vector3().copy(center).addScaledVector(fitDir, dist);
 
-    const views: Array<{ name: string; pos: THREE.Vector3; axes: string }> = [
-      { name: 'current', pos: fitPos, axes: '' },
-      { name: 'front', pos: new THREE.Vector3(center.x, center.y, center.z + dist), axes: `X=${dimX}mm wide, Y=${dimY}mm tall` },
-      { name: 'right', pos: new THREE.Vector3(center.x + dist, center.y, center.z), axes: `Z=${dimZ}mm deep, Y=${dimY}mm tall` },
-      { name: 'top', pos: new THREE.Vector3(center.x, center.y + dist, center.z), axes: `X=${dimX}mm wide, Z=${dimZ}mm deep` },
-    ];
+    const views = [
+      { name: 'current', pos: fitPos },
+      { name: 'front', pos: new THREE.Vector3(center.x, center.y, center.z + dist) },
+      { name: 'right', pos: new THREE.Vector3(center.x + dist, center.y, center.z) },
+      { name: 'top', pos: new THREE.Vector3(center.x, center.y + dist, center.z) },
+    ] as const;
 
     // Offscreen canvas for ruler overlay
     const overlay = document.createElement('canvas');
@@ -848,18 +849,21 @@ export class ThreeEngine {
 
     const images: string[] = [];
     this.withCaptureView(() => {
-      const camera = this.camera;
-      camera.zoom = 1;
-      if (camera instanceof THREE.PerspectiveCamera) {
-        camera.aspect = 1;
-      } else {
-        const half = Math.max(radius * 1.2, 0.05);
-        camera.left = -half; camera.right = half;
-        camera.top = half; camera.bottom = -half;
-      }
-      camera.updateProjectionMatrix();
+      const current = this.camera;
+      // Keep the proxy cube in the frustum even for large parts. Rulers
+      // require a constant world scale across the full depth of the model.
+      const axes = new THREE.OrthographicCamera(-half, half, half, -half, radius * 0.25, dist + 2 * radius);
+      if (current instanceof THREE.PerspectiveCamera) {
+        current.aspect = 1;
+        current.zoom = 1;
+        current.near = axes.near;
+        current.far = axes.far;
+        current.updateProjectionMatrix();
+      } else axes.up.copy(current.up);
 
       for (const view of views) {
+        const camera = view.name === 'current' && current instanceof THREE.PerspectiveCamera ? current : axes;
+        this.camera = camera;
         camera.position.copy(view.pos);
         if (view.name === 'top') camera.up.set(0, 0, -1);
         else if (view.name !== 'current') camera.up.set(0, 1, 0);
@@ -871,61 +875,43 @@ export class ThreeEngine {
         ctx.clearRect(0, 0, size, size);
         ctx.drawImage(this.renderer.domElement, 0, 0, size, size);
         if (view.name !== 'current') {
-          this.drawRuler(ctx, size, view.name, bbMin, bbMax, dist);
+          this.drawRuler(ctx, size, view.name, center, half);
         }
         images.push(overlay.toDataURL('image/webp', 0.6));
       }
     }, size);
 
-    const description = [
-      `Model bounding box: ${dimX} x ${dimY} x ${dimZ} mm (W x H x D).`,
-      `4 views attached: current viewport, front (${views[1].axes}), right (${views[2].axes}), top (${views[3].axes}).`,
-      `Each orthographic view has a graduated ruler (mm) along the left and bottom edges for scale reference.`,
-    ].join(' ');
+    const bounds = getVisibleGeometryBounds(model);
+    const description: string[] = [];
+    if (bounds) {
+      const dimensions = bounds.max.map((max, i) => Number((max - bounds.min[i]).toPrecision(5)));
+      const qualifier = useViewportStore.getState().clipEnabled ? ' before clipping' : '';
+      description.push(`Estimated visible bounds${qualifier}: ${dimensions.join(' x ')} mm (X x Y x Z).`);
+    }
+    description.push(
+      `4 views attached: current orientation (${projection}), orthographic front (X/Y), right (Z/Y), top (X/Z).`,
+      'The three axis views have millimeter rulers along the left and bottom edges.',
+    );
 
-    return { images, description };
+    return { images, description: description.join(' ') };
   }
 
   /** Draw graduated rulers on the left and bottom edges of a captured view */
   private drawRuler(
     ctx: CanvasRenderingContext2D, size: number,
-    viewName: string,
-    bbMin: THREE.Vector3, bbMax: THREE.Vector3,
-    cameraDist: number,
+    viewName: 'front' | 'right' | 'top',
+    center: THREE.Vector3, half: number,
   ) {
-    // Determine which world axes map to screen horizontal/vertical
-    // For perspective camera at distance, compute visible extent
-    const visibleHeight = this.camera instanceof THREE.OrthographicCamera
-      ? (this.camera.top - this.camera.bottom) / this.camera.zoom
-      : 2 * Math.tan((this.camera.fov * Math.PI) / 360) * cameraDist;
-    const visibleWidth = visibleHeight; // aspect = 1
-
-    const center = new THREE.Vector3().addVectors(bbMin, bbMax).multiplyScalar(0.5);
-    let worldMinV: number, worldMaxV: number;
-    let hLabel: string, vLabel: string;
-
-    if (viewName === 'front') {
-      // Looking from +Z: horizontal = X, vertical = Y
-      worldMinV = center.y - visibleHeight / 2;
-      worldMaxV = center.y + visibleHeight / 2;
-      hLabel = 'X'; vLabel = 'Y';
-    } else if (viewName === 'right') {
-      // Looking from +X: horizontal = Z (inverted), vertical = Y
-      worldMinV = center.y - visibleHeight / 2;
-      worldMaxV = center.y + visibleHeight / 2;
-      hLabel = 'Z'; vLabel = 'Y';
-    } else {
-      // top: looking from +Y: horizontal = X, vertical = Z (inverted)
-      worldMinV = center.z - visibleHeight / 2;
-      worldMaxV = center.z + visibleHeight / 2;
-      hLabel = 'X'; vLabel = 'Z';
-    }
+    const horizontal = viewName === 'right' ? 'z' : 'x';
+    const vertical = viewName === 'top' ? 'z' : 'y';
+    const worldMinV = center[vertical] - half, worldMaxV = center[vertical] + half;
+    const hWorldMin = center[horizontal] - half, hWorldMax = center[horizontal] + half;
 
     const margin = 18; // px from edge for ruler
     const tickLen = 4;
 
     // Choose a nice tick interval in mm
-    const worldRange = visibleHeight;
+    const worldRange = 2 * half;
     const targetTicks = 8;
     const rawInterval = worldRange / targetTicks;
     const magnitude = Math.pow(10, Math.floor(Math.log10(rawInterval)));
@@ -934,6 +920,8 @@ export class ThreeEngine {
     for (const c of candidates) {
       if (c * magnitude >= rawInterval) { interval = c * magnitude; break; }
     }
+    const decimals = Math.max(0, -Math.floor(Math.log10(interval)));
+    const label = (value: number) => String(Number(value.toFixed(decimals)));
 
     ctx.save();
     ctx.strokeStyle = 'rgba(200, 200, 220, 0.7)';
@@ -951,7 +939,9 @@ export class ThreeEngine {
     ctx.stroke();
 
     for (let w = vStart; w <= worldMaxV; w += interval) {
-      const screenY = size - ((w - worldMinV) / (worldMaxV - worldMinV)) * size;
+      // The top camera has -Z up, so +Z points down the canvas.
+      const y = ((w - worldMinV) / worldRange) * size;
+      const screenY = viewName === 'top' ? y : size - y;
       if (screenY < 5 || screenY > size - 5) continue;
       ctx.beginPath();
       ctx.moveTo(margin - tickLen, screenY);
@@ -961,13 +951,11 @@ export class ThreeEngine {
       ctx.translate(margin - tickLen - 2, screenY);
       ctx.rotate(-Math.PI / 2);
       ctx.textAlign = 'center';
-      ctx.fillText(`${Math.round(w)}`, 0, 0);
+      ctx.fillText(label(w), 0, 0);
       ctx.restore();
     }
 
     // Horizontal ruler (bottom edge)
-    const hWorldMin = viewName === 'right' ? center.z - visibleWidth / 2 : center.x - visibleWidth / 2;
-    const hWorldMax = viewName === 'right' ? center.z + visibleWidth / 2 : center.x + visibleWidth / 2;
     const hStart = Math.ceil(hWorldMin / interval) * interval;
 
     ctx.beginPath();
@@ -976,24 +964,23 @@ export class ThreeEngine {
     ctx.stroke();
 
     for (let w = hStart; w <= hWorldMax; w += interval) {
-      let screenX = ((w - hWorldMin) / (hWorldMax - hWorldMin)) * size;
-      // Right view and top view Z-axis are inverted
+      let screenX = ((w - hWorldMin) / worldRange) * size;
       if (viewName === 'right') screenX = size - screenX;
       if (screenX < 5 || screenX > size - 5) continue;
       ctx.beginPath();
       ctx.moveTo(screenX, size - margin - tickLen);
       ctx.lineTo(screenX, size - margin + tickLen);
       ctx.stroke();
-      ctx.fillText(`${Math.round(w)}`, screenX, size - margin + tickLen + 6);
+      ctx.fillText(label(w), screenX, size - margin + tickLen + 6);
     }
 
     // Axis labels
     ctx.font = 'bold 10px monospace';
-    ctx.fillText(`${hLabel} (mm)`, size / 2, size - 3);
+    ctx.fillText(`${horizontal.toUpperCase()} (mm)`, size / 2, size - 3);
     ctx.save();
     ctx.translate(5, size / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText(`${vLabel} (mm)`, 0, 0);
+    ctx.fillText(`${vertical.toUpperCase()} (mm)`, 0, 0);
     ctx.restore();
 
     ctx.restore();

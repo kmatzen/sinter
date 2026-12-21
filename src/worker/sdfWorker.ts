@@ -57,13 +57,12 @@ function exportResolution(requested: number | undefined): number {
   return Math.max(32, Math.min(MAX_EXPORT_RESOLUTION, Math.round(requested)));
 }
 
-function prepareBBox(root: SDFNode): BBox {
+function prepareBBox(root: SDFNode, estimated = computeBounds(root)): BBox {
   // `computeBounds` is only the starting hint.  The grid the mesh is built on
   // comes from `verifiedBounds`, which asks the field itself where it can be
   // negative instead of composing a rule per node kind — the mesher should not
   // be able to clip geometry just because a bounds rule and the evaluator
   // disagree, which is what #70 and #73 both were.
-  const estimated = computeBounds(root);
   const bbox = verifiedBounds(root, estimated) ?? estimated;
   const margin = Math.max(
     (bbox.max[0] - bbox.min[0]) * 0.1,
@@ -71,9 +70,10 @@ function prepareBBox(root: SDFNode): BBox {
     (bbox.max[2] - bbox.min[2]) * 0.1,
     1,
   );
-  bbox.min = [bbox.min[0] - margin, bbox.min[1] - margin, bbox.min[2] - margin];
-  bbox.max = [bbox.max[0] + margin, bbox.max[1] + margin, bbox.max[2] + margin];
-  return bbox;
+  return {
+    min: [bbox.min[0] - margin, bbox.min[1] - margin, bbox.min[2] - margin],
+    max: [bbox.max[0] + margin, bbox.max[1] + margin, bbox.max[2] + margin],
+  };
 }
 
 /**
@@ -202,11 +202,12 @@ self.onmessage = (event: MessageEvent<WorkerRequest>) => {
           return;
         }
         validateModelingEnvelope(root);
-        const bbox = prepareBBox(root);
+        const geometryBounds = computeBounds(root);
+        const bbox = prepareBBox(root, geometryBounds);
         const bbMin: [number, number, number] = [...bbox.min];
         const bbMax: [number, number, number] = [...bbox.max];
         const compiled = generateSDFFunction(root, { hotSourceIds: req.hotSourceIds });
-        self.postMessage({ type: 'sdf', rid, glsl: compiled.glsl, paramCount: compiled.paramCount, paramValues: compiled.paramValues, paramSourceIds: compiled.paramSourceIds, sourceParamCount: compiled.sourceParamCount, textures: compiled.textures, bbMin, bbMax, hasWarn: compiled.hasWarn });
+        self.postMessage({ type: 'sdf', rid, glsl: compiled.glsl, paramCount: compiled.paramCount, paramValues: compiled.paramValues, paramSourceIds: compiled.paramSourceIds, sourceParamCount: compiled.sourceParamCount, textures: compiled.textures, bbMin, bbMax, geometryBounds, hasWarn: compiled.hasWarn });
         break;
       }
 
